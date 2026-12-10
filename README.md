@@ -1,30 +1,30 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/title-dark.png">
-    <img alt="CROSSBEAT" src="docs/title.png" width="420">
+    <img alt="CROSSBEAT" src="docs/cover.png">
   </picture>
-</p>
-
-<p align="center">
-  <img src="icons/store/crossbeat-512.png" width="128" height="128" alt="Crossbeat icon">
 </p>
 
 ---
 
 Simple swiping rhythm game.
 
-The track gets more complex as you progress.<br>
-Dark mode.<br>
-Accessibility options.<br>
-Keep track of your high scores.<br>
-Fully offline.<br>
-No microtransactions.<br>
-No telemetry.<br>
-No ads.
+* The track gets more complex as you progress.
+* Dark mode.
+* Accessibility options.
+* Keep track of your high scores.
+* Fully offline.
+* No microtransactions.
+* No telemetry.
+* No ads.
 
 If you want to modify it, feel free to fork it or create a PR.
 
 Made with Godot and <3.
+
+## Screenshots
+
+<img src="docs/1-title.png" width="180" height="320" alt="Title screen"> <img src="docs/2-gameplay.png" width="180" height="320" alt="Gameplay"> <img src="docs/3-dark-lap2.png" width="180" height="320" alt="Dark mode!"> <img src="docs/4-settings.png" width="180" height="320" alt="Settings"> <img src="docs/5-game-over.png" width="180" height="320" alt="Game over"> 
+
 
 ## Install
 
