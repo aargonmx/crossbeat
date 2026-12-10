@@ -1,0 +1,22 @@
+# Godot
+.godot/
+/android/
+*.tmp
+
+# .NET build output
+bin/
+obj/
+.vs/
+*.user
+
+# exports and signing keys
+export/
+*.apk
+*.aab
+*.exe
+*.pck
+*.jks
+*.keystore
+
+# local Visual Studio launch profile (machine-specific Godot path)
+Properties/launchSettings.json

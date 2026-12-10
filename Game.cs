@@ -1,0 +1,559 @@
+using Godot;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+// Game time is the audio clock (Synth.Clock), so steps land on what the player hears.
+public partial class Game : Node2D
+{
+    // Warn = attack-tile highlight, Muted = whiffs and lost hearts
+    sealed record Palette(Color Bg, Color Tile, Color Line, Color Hero, Color Enemy, Color Warn, Color Muted);
+    static readonly Palette Light = new(new("F2EDE4"), new("FFFDF8"), new("1D1B19"), new("2F4BE0"), new("E0402A"), new("FFD866"), new("8A847B"));
+    static readonly Palette Dark = new(new("15161A"), new("23252B"), new("E9E4DA"), new("6C86FF"), new("FF5A47"), new("6B5718"), new("7D7A74"));
+    Palette C = Light;
+
+    const int MaxBpm = 300;                                          // past this, a new lap starts
+    const int Arm = 4;
+    static readonly Vector2[] Dirs = { Vector2.Up, Vector2.Down, Vector2.Left, Vector2.Right };
+    enum Dir { Up, Down, Left, Right }
+    enum State { Title, Play, Paused, Ready, Over }                  // Ready = GET READY count-in after a pause
+
+    sealed class Enemy { public Dir Dir; public int D, From; public double T; }
+    sealed record Beat(double T, int B, double Spb);
+    sealed class Fx { public Dir Dir; public double T; public bool Hit, Poof; }
+
+    Synth synth;
+    State state = State.Title;
+    bool Live => state is State.Play or State.Ready;
+    readonly List<Enemy> enemies = new();
+    readonly List<Beat> queue = new();
+    readonly List<Fx> fx = new();
+    int score, best, bestBpm, peakBpm, lives, combo, beat, lap, lapB;
+    double bpm, nextBeat, lastT = double.NaN, lastSpb, lapT = -9, shake, overAt, countT, countSpb = 1;
+    double now;
+    double Wall => Time.GetTicksUsec() / 1e6;
+
+    static readonly (string Key, string Label)[] Options =
+        { ("sound", "Sound"), ("pulse", "Pulsing effects"), ("particles", "Particles"), ("dark", "Dark mode"), ("fancy", "Fancy graphics") };
+    readonly Dictionary<string, bool> opt = new() { ["sound"] = true, ["pulse"] = true, ["particles"] = true, ["dark"] = false, ["fancy"] = false };
+
+    float U, W, H, T, CX, CY, P;                                     // U = screen density (1 on desktop)
+    FontFile font;
+    SystemFont emojiFont;
+    readonly Dictionary<int, Font> weights = new();
+
+    public override void _Ready()
+    {
+        var player = new AudioStreamPlayer();
+        AddChild(player);
+        synth = new Synth(player);
+        font = GD.Load<FontFile>("res://fonts/SpaceGrotesk.woff2");
+        emojiFont = new SystemFont { FontNames = new[] { "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji" } };
+        foreach (var k in Emoji.Keys)
+            if (ResourceLoader.Exists($"res://art/{k}.png")) art[k] = GD.Load<Texture2D>($"res://art/{k}.png");
+        U = Math.Max(1, DisplayServer.ScreenGetScale());
+        LoadSave();
+        Apply();
+    }
+
+    void Start()
+    {
+        enemies.Clear(); queue.Clear(); fx.Clear();
+        score = 0; lives = 3; combo = 0; bpm = 90; beat = 0; shake = 0; lap = 0; lapB = 0; lapT = -9; peakBpm = 0;
+        lastT = double.NaN; lastSpb = 0;
+        nextBeat = synth.Clock + 0.3;
+        state = State.Play;
+    }
+
+    // Synth callback: book every beat that starts before `until`.
+    void Book(double until)
+    {
+        if (!Live) return;
+        while (nextBeat < until)
+        {
+            double spb = 60 / bpm;
+            Music(nextBeat, beat, spb);
+            queue.Add(new Beat(nextBeat, beat, spb));
+            nextBeat += spb; beat++;
+            if (beat % 16 == 0) bpm += 6;
+            if (bpm > MaxBpm)
+            {
+                lap++; lapB = beat; lapT = nextBeat;
+                bpm = Math.Min(240, 150 + 15 * (lap - 1));
+            }
+        }
+    }
+
+    static readonly double[] Bass = { 55, 55, 65.4, 82.4, 43.7, 43.7, 49, 49 };
+    static readonly double[] Lead = { 440, 523, 659, 523, 349, 440, 392, 494 };
+    double Transpose => Math.Pow(2, lap % 12 / 12.0);
+
+    // One new layer joins at every speed-up (every 16 beats); after a lap the song rebuilds from the lead layer.
+    void Music(double t, int b, double spb)
+    {
+        int L = ((b - lapB) >> 4) + (lap > 0 ? 2 : 0);
+        double k = Transpose;
+        synth.Kick(t);
+        synth.Tone(t, Bass[b % 8] * k, Synth.Wave.Saw, 0.3, spb * 0.9, 600);
+        if (L >= 1)
+        {
+            synth.Hiss(t + spb / 2, 7000, 0.22, 0.05);               // offbeat hat
+            if (b % 2 == 1) synth.Hiss(t, 1500, 0.45, 0.15);         // snare on 2 & 4
+        }
+        if (L >= 2 && b % 2 == 0) synth.Tone(t, Lead[b / 2 % 8] * k, Synth.Wave.Square, 0.07, spb * 0.5, 2500);   // lead
+        if (L >= 3) foreach (var o in new[] { 0.25, 0.75 }) synth.Hiss(t + spb * o, 9000, 0.1, 0.03);              // 16th hats
+        if (L >= 4) synth.Tone(t + spb / 2, Bass[b % 8] * 2 * k, Synth.Wave.Saw, 0.15, spb * 0.4, 900);           // offbeat bass octave
+        if (L >= 5) for (int i = 0; i < 4; i++)                                                                   // 16th arpeggio
+            synth.Tone(t + i * spb / 4, Lead[(b * 4 + i) % 8] * 2 * k, Synth.Wave.Triangle, 0.04, spb * 0.2, 6000);
+        if (L >= 6 && b % 2 == 1) synth.Tone(t + spb / 2, Lead[(b + 3) % 8] * k, Synth.Wave.Square, 0.05, spb * 0.4, 3000);   // counter-melody
+        if (L >= 7 && b % 16 == 0) synth.Hiss(t, 3000, 0.5, 1.2);                                                 // crash every 4 bars
+    }
+    void SfxHit() => synth.Tone(now, 880 * Transpose, Synth.Wave.Triangle, 0.4, 0.12, 5000);
+    void SfxHurt() => synth.Tone(now, 90 * Transpose, Synth.Wave.Square, 0.5, 0.35, 800);
+
+    // Hit window is centered on the beat: a swing up to Grace early or late still counts.
+    double Grace => Math.Min(0.12, 0.35 * 60 / bpm);
+    double NextStepT => queue.Count > 0 ? queue[0].T : nextBeat;
+    int ShownBpm => (int)Math.Round(lastSpb > 0 ? 60 / lastSpb : bpm);   // tempo of the beat being heard, not the one booked ahead
+    int CountDots => (int)Math.Clamp(Math.Floor((now - countT) / countSpb) + 1, 0, 4);
+
+    void Step(int b, double t)
+    {
+        foreach (var e in enemies) { e.From = e.D; e.D--; e.T = t; }
+        if (b < 2) return;
+        // fewer empty beats past 200 BPM
+        double p = Math.Min(0.8, 0.35 + b * 0.004) + 0.15 * Math.Clamp((ShownBpm - 200) / 100.0, 0, 1);
+        if (GD.Randf() < p)
+            enemies.Add(new Enemy { Dir = (Dir)GD.RandRange(0, 3), D = Arm, From = Arm + 1, T = t });
+    }
+
+    // An enemy that reaches the player only hurts once the late window has passed.
+    void ResolveHits()
+    {
+        var reached = enemies.Where(e => e.D <= 0 && now >= e.T + Grace).ToList();
+        if (reached.Count == 0) return;
+        lives -= reached.Count; combo = 0; shake = 12 * U; SfxHurt();
+        enemies.RemoveAll(reached.Contains);
+        if (lives <= 0)
+        {
+            state = State.Over; overAt = Wall;
+            if (peakBpm > bestBpm) { bestBpm = peakBpm; Save(); }
+        }
+    }
+
+    void Swing(Dir dir)
+    {
+        if (state != State.Play) return;
+        // reach: tile 1, plus tile 2 if the beat that brings it in is within the early window
+        int reach = NextStepT - now <= Grace ? 2 : 1;
+        var target = enemies.Where(e => e.Dir == dir && e.D <= reach).OrderBy(e => e.D).FirstOrDefault();
+        fx.Add(new Fx { Dir = dir, T = Wall, Hit = target != null });
+        if (target == null) { combo = 0; return; }
+        enemies.Remove(target);
+        combo++; score += 10 * Math.Min(combo, 10) * (lap + 1); SfxHit();
+        if (opt["particles"]) fx.Add(new Fx { Dir = dir, T = Wall, Poof = true });
+        if (score > best) { best = score; Save(); }
+    }
+
+    void Pause()
+    {
+        if (!Live) return;
+        state = State.Paused; synth.Pause(); held.Clear(); fingers.Clear(); focus = Options.Length;
+    }
+
+    // Resume with a 4-beat GET READY count-in on the paused song's beat grid, then play on the beat after.
+    void Resume()
+    {
+        if (state != State.Paused) return;
+        synth.Resume();
+        now = synth.Clock;
+        double g0 = NextStepT, spb = queue.Count > 0 ? queue[0].Spb : 60 / bpm;
+        countT = g0 - Math.Floor((g0 - now) / spb) * spb;            // next grid beat (paused mid count-in: g0 is up to 4 beats away)
+        countSpb = spb;
+        double shift = countT + 4 * spb - g0;
+        for (int i = 0; i < queue.Count; i++)
+        {
+            var q = queue[i] = queue[i] with { T = queue[i].T + shift };
+            Music(q.T, q.B, q.Spb);
+        }
+        nextBeat += shift; lapT += shift;
+        foreach (var e in enemies) if (e.D <= 0) e.T += shift;       // an enemy in its late window keeps that window
+        for (int i = 0; i < 4; i++) synth.Tone(countT + i * spb, i == 3 ? 1320 : 880, Synth.Wave.Square, 0.1, 0.06, 4000);
+        state = State.Ready;
+    }
+
+    void Apply()
+    {
+        C = opt["dark"] ? Dark : Light;
+        synth.Volume = opt["sound"] ? 1 : 0;
+    }
+
+    public override void _Process(double delta)
+    {
+        var size = GetViewportRect().Size;
+        W = size.X; H = size.Y;
+        T = Math.Min(W / 9.4f, H / 14.5f);                          // 9-tile board plus room for the HUD
+        CX = W / 2; CY = H / 2;
+        P = Mathf.Round(Math.Clamp(T * 1.05f, 48 * U, 72 * U));
+        if (opt["fancy"]) MakeBricks();
+
+        if (state != State.Paused) synth.Fill(Book);
+        now = synth.Clock;
+        if (Live)
+        {
+            // during GET READY the queue sits 4 beats ahead, so nothing steps; swings open with the early window
+            if (state == State.Ready && now >= countT + 4 * countSpb - Grace) state = State.Play;
+            while (queue.Count > 0 && queue[0].T <= now)
+            {
+                var q = queue[0]; queue.RemoveAt(0);
+                lastT = q.T; lastSpb = q.Spb; peakBpm = Math.Max(peakBpm, ShownBpm);
+                Step(q.B, q.T);
+            }
+            ResolveHits();
+        }
+        QueueRedraw();
+    }
+
+    readonly HashSet<int> fingers = new();
+    readonly HashSet<Key> held = new();
+    bool multi, keyFocus;
+    int focus;
+    Vector2 touchStart;
+    static readonly Dictionary<Key, Dir> Keys = new()
+    {
+        [Key.Up] = Dir.Up, [Key.Down] = Dir.Down, [Key.Left] = Dir.Left, [Key.Right] = Dir.Right,
+        [Key.W] = Dir.Up, [Key.S] = Dir.Down, [Key.A] = Dir.Left, [Key.D] = Dir.Right,
+    };
+
+    public override void _UnhandledInput(InputEvent e)
+    {
+        if (e is InputEventScreenTouch touch)                        // mouse clicks arrive as touches too
+        {
+            if (touch.Pressed)
+            {
+                keyFocus = false;
+                if (state == State.Paused) { MenuTap(touch.Position); return; }
+                if (Live && PauseRect.HasPoint(touch.Position)) { Pause(); return; }
+                fingers.Add(touch.Index);
+                if (fingers.Count > 1) multi = true;                 // a second finger voids the whole gesture
+                else { multi = false; touchStart = touch.Position; }
+                return;
+            }
+            fingers.Remove(touch.Index);
+            if (state == State.Paused) return;
+            if (state == State.Title || (state == State.Over && Wall - overAt > 0.8)) { Start(); return; }
+            if (multi) return;
+            var d = touch.Position - touchStart;
+            if (d.Length() < Math.Max(20 * U, T * 0.4f)) return;
+            Swing(Math.Abs(d.X) > Math.Abs(d.Y) ? (d.X > 0 ? Dir.Right : Dir.Left) : (d.Y > 0 ? Dir.Down : Dir.Up));
+        }
+        else if (e is InputEventKey key)
+        {
+            if (!key.Pressed) { held.Remove(key.Keycode); return; }
+            if (key.Echo) return;
+            keyFocus = true;
+            if (state == State.Paused) { MenuKey(key.Keycode); return; }
+            if (key.Keycode is Key.Escape or Key.P) { Pause(); return; }
+            if (!Live) { if (key.Keycode is Key.Space or Key.Enter) Start(); return; }
+            if (!Keys.TryGetValue(key.Keycode, out var dir)) return;
+            held.Add(key.Keycode);
+            if (held.Count == 1) Swing(dir);                         // ignored while another direction key is held
+        }
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what is (int)NotificationApplicationFocusOut or (int)NotificationApplicationPaused) { held.Clear(); Pause(); }
+    }
+
+    Rect2 PauseRect => new(10 * U, 10 * U, P, P);
+
+    (Rect2 Win, Rect2[] Rows, Rect2 Resume) Menu()
+    {
+        float w = Math.Min(300 * U, W * 0.86f), h = 400 * U, pad = 22 * U;
+        var win = new Rect2(CX - w / 2, CY - h / 2, w, h);
+        var rows = Enumerable.Range(0, Options.Length)
+            .Select(i => new Rect2(win.Position.X + pad, win.Position.Y + 68 * U + i * 44 * U, w - 2 * pad, 44 * U)).ToArray();
+        return (win, rows, new Rect2(win.Position.X + pad, win.End.Y - 70 * U, w - 2 * pad, 50 * U));
+    }
+
+    void Activate(int i)
+    {
+        if (i == Options.Length) { Resume(); return; }
+        var k = Options[i].Key;
+        opt[k] = !opt[k];
+        Apply(); Save();
+    }
+
+    void MenuTap(Vector2 p)
+    {
+        var (_, rows, resume) = Menu();
+        if (resume.HasPoint(p)) Resume();
+        for (int i = 0; i < rows.Length; i++) if (rows[i].HasPoint(p)) Activate(i);
+    }
+
+    void MenuKey(Key k)
+    {
+        int n = Options.Length + 1;
+        if (k is Key.Escape or Key.P) Resume();
+        else if (k is Key.Up or Key.W) focus = (focus + n - 1) % n;
+        else if (k is Key.Down or Key.S) focus = (focus + 1) % n;
+        else if (k is Key.Enter or Key.KpEnter or Key.Space) Activate(focus);
+    }
+
+    const string SavePath = "user://crossbeat.cfg";
+    void LoadSave()
+    {
+        var cfg = new ConfigFile();
+        cfg.Load(SavePath);
+        best = cfg.GetValue("best", "score", 0).AsInt32();
+        bestBpm = cfg.GetValue("best", "bpm", 0).AsInt32();
+        foreach (var (k, _) in Options) opt[k] = cfg.GetValue("settings", k, opt[k]).AsBool();
+    }
+    void Save()
+    {
+        var cfg = new ConfigFile();
+        cfg.SetValue("best", "score", best);
+        cfg.SetValue("best", "bpm", bestBpm);
+        foreach (var (k, _) in Options) cfg.SetValue("settings", k, opt[k]);
+        cfg.Save(SavePath);
+    }
+
+    // Fancy graphics (joke toggle): res://art/<name>.png, or the emoji if the file is missing
+    static readonly Dictionary<string, string> Emoji = new()
+        { ["hero-iddle"] = "🧍", ["hero-left"] = "🤺", ["hero-up"] = "🙆", ["hero-down"] = "🙇", ["enemy"] = "🏃" };
+    readonly Dictionary<string, Texture2D> art = new();
+    static readonly Color[] BrickShades = { new("7F3425"), new("923C2A"), new("A64430"), new("BA4C36"), new("C85841") };
+    ImageTexture bricks;
+    int brickSize;
+
+    void MakeBricks()
+    {
+        int s = Math.Max(8, (int)Math.Round(T));
+        if (s == brickSize) return;
+        brickSize = s;
+        var img = Image.CreateEmpty(s, s, false, Image.Format.Rgba8);
+        img.Fill(new Color("B9B1A6"));                               // mortar
+        float h = s / 4f, w = s / 2f, m = Math.Max(1, s * 0.03f);
+        Rect2I R(float x, float y, float rw, float rh) => new((int)x, (int)y, (int)Math.Ceiling(rw), (int)Math.Ceiling(rh));
+        for (int row = 0; row < 4; row++)
+            for (int i = -1; i < 3; i++)
+            {
+                float bx = i * w + row % 2 * w / 2;
+                var shade = BrickShades[Math.Abs(row * 7 + i * 13) % 5];
+                img.FillRect(R(bx + m, row * h + m, w - 2 * m, h - 2 * m), shade);
+                img.FillRect(R(bx + m, row * h + m, w - 2 * m, m * 1.5f), shade.Lerp(Colors.White, 0.15f));   // lit top edge
+            }
+        bricks = ImageTexture.CreateFromImage(img);
+    }
+
+    Vector2 shakeOff;
+
+    // centered at `at`, fitted into an s×s box; flip mirrors it horizontally
+    void Sprite(string k, Vector2 at, float s, bool flip = false)
+    {
+        DrawSetTransform(at + shakeOff, 0, new Vector2(flip ? -1 : 1, 1));
+        if (art.TryGetValue(k, out var tex))
+        {
+            var sz = tex.GetSize() * Math.Min(s / tex.GetWidth(), s / tex.GetHeight());
+            DrawTextureRect(tex, new Rect2(-sz / 2, sz), false);
+        }
+        else
+        {
+            int fs = (int)(s * 0.8f);
+            float y = (emojiFont.GetAscent(fs) - emojiFont.GetDescent(fs)) / 2;
+            DrawString(emojiFont, new Vector2(-s, y), Emoji[k], HorizontalAlignment.Center, 2 * s, fs);
+        }
+        DrawSetTransform(shakeOff);
+    }
+
+    Vector2 Tile(Dir dir, float d) => new Vector2(CX, CY) + Dirs[(int)dir] * d * T;
+
+    Font Weight(int w)                                              // variable font
+    {
+        if (!weights.TryGetValue(w, out var f))
+            weights[w] = f = new FontVariation
+            {
+                BaseFont = font,
+                VariationOpentype = new Godot.Collections.Dictionary { { TextServerManager.GetPrimaryInterface().NameToTag("wght"), w } },
+            };
+        return f;
+    }
+
+    // centered on x (or starting at x), baseline at y
+    void Text(string s, float x, float y, float size, int weight, Color color, bool left = false) =>
+        DrawString(Weight(weight), new Vector2(left ? x : x - 2000, y), s, left ? HorizontalAlignment.Left : HorizontalAlignment.Center, left ? -1 : 4000, (int)size, color);
+
+    void Box(Rect2 r, Color fill, float border)                     // CSS-style border, drawn inside the rect
+    {
+        DrawRect(r, fill);
+        DrawRect(r.Grow(-border / 2), C.Line, false, border);
+    }
+
+    void Stick(Vector2 c, float s, Color color, float lean = 0)
+    {
+        float lw = Math.Max(2 * U, s * 0.08f);
+        DrawArc(c + new Vector2(lean, -s * 0.28f), s * 0.12f, 0, Mathf.Tau, 24, color, lw, true);
+        DrawLine(c + new Vector2(lean, -s * 0.16f), c + new Vector2(0, s * 0.12f), color, lw, true);
+        DrawLine(c + new Vector2(-s * 0.2f, -s * 0.05f), c + new Vector2(s * 0.2f + lean, -s * 0.05f), color, lw, true);
+        DrawLine(c + new Vector2(0, s * 0.12f), c + new Vector2(-s * 0.14f, s * 0.34f), color, lw, true);
+        DrawLine(c + new Vector2(0, s * 0.12f), c + new Vector2(s * 0.14f, s * 0.34f), color, lw, true);
+    }
+
+    void Heart(Vector2 c, float s, bool full)
+    {
+        static Vector2 Bez(Vector2 a, Vector2 b, Vector2 d, Vector2 e, float t) =>
+            a * (1 - t) * (1 - t) * (1 - t) + b * 3 * (1 - t) * (1 - t) * t + d * 3 * (1 - t) * t * t + e * t * t * t;
+        Vector2 P(float x, float y) => c + new Vector2(x, y) * s;
+        var pts = new List<Vector2>();
+        for (int i = 0; i <= 16; i++) pts.Add(Bez(P(0, .36f), P(-.62f, -.04f), P(-.32f, -.56f), P(0, -.2f), i / 16f));
+        for (int i = 1; i <= 16; i++) pts.Add(Bez(P(0, -.2f), P(.32f, -.56f), P(.62f, -.04f), P(0, .36f), i / 16f));
+        if (full) DrawColoredPolygon(pts.ToArray(), C.Enemy);
+        else { pts.Add(pts[0]); DrawPolyline(pts.ToArray(), C.Muted, 3 * U, true); }
+    }
+
+    public override void _Draw()
+    {
+        if (T <= 0) return;                                          // first frame draws before _Process has measured the screen
+        double wall = Wall;
+        bool fancy = opt["fancy"];
+        DrawRect(new Rect2(0, 0, W, H), C.Bg);
+        shakeOff = Vector2.Zero;
+        if (shake > 0)
+        {
+            shakeOff = new Vector2((float)GD.RandRange(-0.5, 0.5), (float)GD.RandRange(-0.5, 0.5)) * (float)shake;
+            shake *= 0.85; if (shake < 0.5) shake = 0;
+        }
+        DrawSetTransform(shakeOff);
+
+        // the board thumps on game beats, and on count beats during GET READY
+        double pt = state == State.Play ? lastT : state == State.Ready && CountDots > 0 ? countT + (CountDots - 1) * countSpb : double.NaN;
+        float pulse = opt["pulse"] && !double.IsNaN(pt) ? (float)Math.Max(0, 1 - (now - pt) * 6) : 0;
+
+        void Cell(Vector2 c, bool hl)
+        {
+            var r = new Rect2(c - new Vector2(T, T) / 2, T, T);
+            if (fancy)
+            {
+                DrawTextureRect(bricks, r, false);
+                if (hl) DrawRect(r, new Color(1, 214 / 255f, 90 / 255f, 0.5f));
+            }
+            else DrawRect(r, hl ? C.Warn : C.Tile);
+            DrawRect(r, C.Line, false, (3 + pulse) * U);
+        }
+        Cell(new Vector2(CX, CY), false);
+        foreach (Dir dir in Enum.GetValues<Dir>())
+            for (int d = 1; d <= Arm; d++) Cell(Tile(dir, d), d == 1 && enemies.Any(e => e.Dir == dir && e.D == 1));
+
+        if (state != State.Title)
+        {
+            foreach (var e in enemies)
+            {
+                float k = (float)Math.Clamp((now - e.T) / Math.Min(0.12, 24 / bpm), 0, 1);
+                var pos = Tile(e.Dir, e.From).Lerp(Tile(e.Dir, e.D), k) - new Vector2(0, Mathf.Sin(k * Mathf.Pi) * T * 0.25f);
+                if (fancy) Sprite("enemy", pos, T * 0.9f); else Stick(pos, T * 0.9f, C.Enemy);
+            }
+            fx.RemoveAll(f => wall - f.T >= 0.25);
+            foreach (var f in fx)
+            {
+                float a = 1 - (float)(wall - f.T) / 0.25f;
+                var at = Tile(f.Dir, 1);
+                if (f.Poof)
+                {
+                    var col = C.Enemy with { A = a };
+                    for (int i = 0; i < 8; i++)
+                    {
+                        float r = (1 - a) * T * 0.7f;
+                        DrawRect(new Rect2(at.X + Mathf.Cos(i) * r - 3 * U, at.Y + Mathf.Sin(i * 1.7f) * r - 3 * U, 6 * U, 6 * U), col);
+                    }
+                }
+                else
+                {
+                    var v = Dirs[(int)f.Dir];
+                    float ang = v.Angle();
+                    DrawArc(new Vector2(CX, CY) + v * T * 0.55f, T * 0.45f, ang - 1, ang + 1, 16, (f.Hit ? C.Enemy : C.Muted) with { A = a }, 6 * U, true);
+                }
+            }
+        }
+        var last = fx.LastOrDefault(f => !f.Poof);
+        var heroAt = new Vector2(CX, CY + pulse * 3 * U);
+        float heroSize = T * (0.9f + pulse * 0.08f);
+        if (fancy)                                                   // pose follows the swing; right = mirrored left
+            Sprite(last == null ? "hero-iddle" : last.Dir == Dir.Right ? "hero-left" : "hero-" + last.Dir.ToString().ToLower(), heroAt, heroSize, last?.Dir == Dir.Right);
+        else Stick(heroAt, heroSize, C.Hero, last != null ? Dirs[(int)last.Dir].X * T * 0.12f : 0);
+        DrawSetTransform(Vector2.Zero);
+
+        float top = CY - 4.5f * T, bottom = CY + 4.5f * T;
+        if (state == State.Title)
+        {
+            Text("CROSSBEAT", CX, top - T * 1.25f, T * 0.85f, 700, C.Line);
+            Text("Swipe to hit enemies next to you", CX, top - T * 0.5f, T * 0.36f, 500, C.Line);
+            Text("Tap to start" + (best > 0 ? $"  ·  Best {best}" : ""), CX, bottom + T * 1.2f, T * 0.36f, 500, C.Line);
+            return;
+        }
+        Text(score.ToString(), CX, top - T * 1.2f, T * 0.85f, 700, C.Line);
+        if (combo > 1) Text($"{combo}x combo", CX, top - T * 0.5f, T * 0.4f, 600, C.Line);
+
+        float hy = bottom + T * 0.35f + P / 2;
+        for (int i = 0; i < 3; i++) Heart(new Vector2(CX + (i - 1) * P * 1.3f, hy), P, i < lives);
+        Text($"{ShownBpm} BPM" + (lap > 0 ? $"  ·  Lap {lap + 1} ×{lap + 1}" : ""), CX, hy + P / 2 + T * 0.6f, T * 0.38f, 600, C.Line);
+
+        if (Live)                                                    // pause button, drawn like a board tile
+        {
+            var r = PauseRect;
+            Box(r, C.Tile, 3 * U);
+            var c = r.GetCenter();
+            DrawRect(new Rect2(c.X - 8 * U, c.Y - 9 * U, 5 * U, 18 * U), C.Line);
+            DrawRect(new Rect2(c.X + 3 * U, c.Y - 9 * U, 5 * U, 18 * U), C.Line);
+        }
+
+        // banners use the empty corner beside the cross, never over enemies
+        double since = now - lapT;
+        if (since >= 0 && since < 2 && state == State.Play)
+        {
+            var col = C.Hero with { A = (float)Math.Min(1, 2 - since) };
+            Text($"LAP {lap + 1}", CX - T * 2.5f, CY - T * 2.4f, T * 0.6f, 700, col);
+            Text($"Score ×{lap + 1}", CX - T * 2.5f, CY - T * 1.9f, T * 0.3f, 600, col);
+        }
+        if (state == State.Ready)                                    // GET READY with 4 square count dots
+        {
+            float s = T * 0.24f, sp = T * 0.14f, x0 = CX - T * 2.5f - (4 * s + 3 * sp) / 2, y = CY - T * 2.15f;
+            Text("GET READY", CX - T * 2.5f, CY - T * 2.4f, T * 0.4f, 700, C.Hero);
+            for (int i = 0; i < 4; i++)
+            {
+                var r = new Rect2(x0 + i * (s + sp), y, s, s);
+                if (i < CountDots) DrawRect(r, C.Hero); else DrawRect(r.Grow(-U), C.Hero, false, 2 * U);
+            }
+        }
+        if (state == State.Paused)
+        {
+            var (win, rows, resume) = Menu();
+            Box(win, C.Bg, 3 * U);
+            Text("PAUSED", CX, win.Position.Y + 50 * U, 28 * U, 700, C.Line);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var row = rows[i];
+                Text(Options[i].Label, row.Position.X, row.GetCenter().Y + 6 * U, 17 * U, 500, C.Line, true);
+                var box = new Rect2(row.End.X - 28 * U, row.GetCenter().Y - 14 * U, 28 * U, 28 * U);
+                Box(box, C.Tile, 3 * U);
+                var c = box.GetCenter();
+                if (opt[Options[i].Key])
+                    DrawPolyline(new[] { c + new Vector2(-7, 0) * U, c + new Vector2(-2.5f, 4.5f) * U, c + new Vector2(7, -5) * U }, C.Hero, 4 * U);
+                if (keyFocus && focus == i) DrawRect(box.Grow(3.5f * U), C.Warn, false, 3 * U);
+            }
+            Text($"Crossbeat by aargon v{ProjectSettings.GetSetting("application/config/version")}", CX, rows[^1].End.Y + 27 * U, 13 * U, 500, C.Muted);
+            Box(resume, C.Hero, 3 * U);
+            Text("RESUME", CX, resume.GetCenter().Y + 6.5f * U, 18 * U, 700, C.Tile);
+            if (keyFocus && focus == Options.Length) DrawRect(resume.Grow(3.5f * U), C.Warn, false, 3 * U);
+        }
+        if (state == State.Over)
+        {
+            DrawRect(new Rect2(0, 0, W, H), new Color(0, 0, 0, 0.6f));
+            Text("GAME OVER", CX, H / 2 - T * 0.4f, T * 0.6f, 700, Colors.White);
+            Text($"Score {score}  ·  Best {best}", CX, H / 2 + T * 0.25f, T * 0.32f, 500, Colors.White);
+            Text($"BPM {ShownBpm}  ·  Best {bestBpm}", CX, H / 2 + T * 0.75f, T * 0.32f, 500, Colors.White);
+            if (lap > 0) Text($"Lap {lap + 1}", CX, H / 2 + T * 1.25f, T * 0.32f, 500, Colors.White);
+            Text("Tap to retry", CX, H / 2 + T * 1.9f, T * 0.32f, 500, Colors.White);
+        }
+    }
+}
