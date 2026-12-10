@@ -656,7 +656,7 @@ public partial class Game : Node2D
         var hi = Light.Warn;                                         // highlight on the dark overlays
         if (state == State.Name)
         {
-            DrawRect(new Rect2(0, 0, W, H), new Color(0, 0, 0, 0.6f));
+            DrawRect(new Rect2(0, 0, W, H), new Color(0, 0, 0, 0.75f));
             Text("NEW HIGH SCORE", CX, H / 2 - T * 2.2f, T * 0.6f, 700, hi);
             Text(score.ToString(), CX, H / 2 - T * 1.45f, T * 0.45f, 600, Colors.White);
             string n = nameInput.Text;
@@ -672,7 +672,7 @@ public partial class Game : Node2D
         }
         if (state == State.Over)
         {
-            DrawRect(new Rect2(0, 0, W, H), new Color(0, 0, 0, 0.6f));
+            DrawRect(new Rect2(0, 0, W, H), new Color(0, 0, 0, 0.75f));
             float y0 = H / 2 - T * 2.6f;
             Text("GAME OVER", CX, y0, T * 0.6f, 700, Colors.White);
             Text($"Score {score}  ·  Best {best}", CX, y0 + T * 0.65f, T * 0.32f, 500, Colors.White);
