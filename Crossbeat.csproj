@@ -5,4 +5,7 @@
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <Nullable>disable</Nullable>
   </PropertyGroup>
+  <Target Name="CheckGodotPath" BeforeTargets="Build" Condition=" '$(BuildingInsideVisualStudio)' == 'true' And '$(GODOT)' == '' ">
+    <Error Text="Download Godot Engine-.NET and create a system environment variable named GODOT pointing to its executable, then restart Visual Studio." />
+  </Target>
 </Project>
