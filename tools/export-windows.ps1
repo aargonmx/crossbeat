@@ -42,7 +42,8 @@ for ($i = 0; $i -lt $sections; $i++) {
 }
 $bytes[$pe + 92] = 2; $bytes[$pe + 93] = 0                        # optional header Subsystem = Windows GUI
 $f = [IO.File]::Create($exe); $f.Write($bytes, 0, $end); $f.Close()
-& $rcedit $exe --set-icon (Join-Path $root 'icons\crossbeat.ico') --set-version-string FileDescription Crossbeat --set-version-string ProductName Crossbeat
+$version = [regex]::Match((Get-Content (Join-Path $root 'project.godot') -Raw), 'config/version="([^"]+)"').Groups[1].Value
+& $rcedit $exe --set-icon (Join-Path $root 'icons\crossbeat.ico') --set-version-string FileDescription Crossbeat --set-version-string ProductName Crossbeat --set-file-version $version --set-product-version $version
 if ($LASTEXITCODE) { throw 'rcedit failed.' }
 $f = [IO.File]::Open($exe, 'Append'); $f.Write($bytes, $end, $bytes.Length - $end); $f.Close()
 
