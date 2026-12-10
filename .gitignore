@@ -20,3 +20,6 @@ export/
 
 # local Visual Studio launch profile (machine-specific Godot path)
 Properties/launchSettings.json
+
+# downloaded packing tools (tools/export-windows.ps1)
+.tools/
