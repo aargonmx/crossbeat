@@ -233,9 +233,8 @@ public partial class Game : Node2D
 
     // Color filters: hero, enemy and attack-tile colors from color-blind-safe sets (based on Okabe-Ito).
     // High contrast drops color altogether, for achromatopsia and low vision.
-    Palette Pal()
+    Palette Pal(bool d)
     {
-        bool d = opt["dark"];
         var p = d ? Dark : Light;
         Color Pick(string light, string dark) => new(d ? dark : light);
         return filter switch
@@ -251,7 +250,7 @@ public partial class Game : Node2D
 
     void Apply()
     {
-        C = Pal();
+        C = Pal(opt["dark"]);
         synth.Volume = opt["sound"] ? 1 : 0;
     }
 
@@ -653,7 +652,7 @@ public partial class Game : Node2D
             Text("CLOSE", CX, resume.GetCenter().Y + 6.5f * U, 18 * U, 700, C.Tile);
             if (keyFocus && focus == Options.Length + 1) DrawRect(resume.Grow(3.5f * U), C.Warn, false, 3 * U);
         }
-        var hi = Light.Warn;                                         // highlight on the dark overlays
+        var hi = Pal(false).Warn;                                    // the attack-tile color (its bright light-mode shade) on the dark overlays
         if (state == State.Name)
         {
             DrawRect(new Rect2(0, 0, W, H), new Color(0, 0, 0, 0.75f));
