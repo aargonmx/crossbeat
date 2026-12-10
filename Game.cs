@@ -34,10 +34,12 @@ public partial class Game : Node2D
     double Wall => Time.GetTicksUsec() / 1e6;
 
     static readonly (string Key, string Label)[] Options =
-        { ("sound", "Sound"), ("pulse", "Pulsing effects"), ("particles", "Particles"), ("dark", "Dark mode"), ("fancy", "Fancy graphics") };
-    readonly Dictionary<string, bool> opt = new() { ["sound"] = true, ["pulse"] = true, ["particles"] = true, ["dark"] = false, ["fancy"] = false };
+        { ("sound", "Sound"), ("pulse", "Pulsing effects"), ("particles", "Particles"), ("haptics", "Haptic feedback"), ("dark", "Dark mode"), ("fancy", "Fancy graphics") };
+    readonly Dictionary<string, bool> opt = new() { ["sound"] = true, ["pulse"] = true, ["particles"] = true, ["haptics"] = true, ["dark"] = false, ["fancy"] = false };
+    static readonly string[] Filters = { "Off", "Deuteranopia", "Protanopia", "Tritanopia", "High contrast" };
+    int filter;
 
-    float U, W, H, T, CX, CY, P;                                     // U = screen density (1 on desktop)
+    float U, W, H, T, CX, CY, P;                                     // U = UI scale: 1 at the default 540×960 window, grows with the board
     FontFile font;
     SystemFont emojiFont;
     readonly Dictionary<int, Font> weights = new();
@@ -59,7 +61,6 @@ public partial class Game : Node2D
         emojiFont = new SystemFont { FontNames = new[] { "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji" } };
         foreach (var k in Emoji.Keys)
             if (ResourceLoader.Exists($"res://art/{k}.png")) art[k] = GD.Load<Texture2D>($"res://art/{k}.png");
-        U = Math.Max(1, DisplayServer.ScreenGetScale());
         LoadSave();
         Apply();
     }
@@ -153,7 +154,7 @@ public partial class Game : Node2D
     // Arcade-style high score table: top 5 on this device, under names of up to 4 letters or digits.
     // An invisible text field over the four boxes does the typing, so phones open their on-screen keyboard.
     const int BoardSize = 5;
-    readonly List<(string Name, int Score)> board = new();
+    readonly List<(string Name, int Score, int Bpm)> board = new();   // Bpm = the run's peak tempo
     LineEdit nameInput;
     int newRank = -1;
     bool MakesBoard => score > 0 && (board.Count < BoardSize || score > board[^1].Score);
@@ -173,7 +174,7 @@ public partial class Game : Node2D
         if (nameInput.Text.Length == 0 || Wall - overAt < 0.8) return;   // a tap meant for the game doesn't save by accident
         newRank = board.FindIndex(b => score > b.Score);
         if (newRank < 0) newRank = board.Count;
-        board.Insert(newRank, (nameInput.Text, score));
+        board.Insert(newRank, (nameInput.Text, score, peakBpm));
         if (board.Count > BoardSize) board.RemoveAt(BoardSize);
         nameInput.ReleaseFocus(); nameInput.Hide();
         state = State.Over; overAt = Wall;
@@ -190,20 +191,29 @@ public partial class Game : Node2D
         if (target == null) { combo = 0; return; }
         enemies.Remove(target);
         combo++; score += 10 * Math.Min(combo, 10) * (lap + 1); SfxHit();
+        if (opt["haptics"]) Input.VibrateHandheld(25);
         if (opt["particles"]) fx.Add(new Fx { Dir = dir, T = Wall, Poof = true });
         if (score > best) { best = score; Save(); }
     }
 
+    // The settings menu opens from the gear during play (pausing it) or on the title screen.
+    State pausedFrom;
+    bool Settings => state == State.Paused;
+    bool OnTitle => state == State.Title || Settings && pausedFrom == State.Title;
+
     void Pause()
     {
-        if (!Live) return;
-        state = State.Paused; synth.Pause(); held.Clear(); fingers.Clear(); focus = Options.Length;
+        if (!Live && state != State.Title) return;
+        if (Live) synth.Pause();
+        pausedFrom = state;
+        state = State.Paused; held.Clear(); fingers.Clear(); focus = Options.Length + 1;
     }
 
     // Resume with a 4-beat GET READY count-in on the paused song's beat grid, then play on the beat after.
     void Resume()
     {
         if (state != State.Paused) return;
+        if (pausedFrom == State.Title) { state = State.Title; return; }
         synth.Resume();
         now = synth.Clock;
         double g0 = NextStepT, spb = queue.Count > 0 ? queue[0].Spb : 60 / bpm;
@@ -221,9 +231,27 @@ public partial class Game : Node2D
         state = State.Ready;
     }
 
+    // Color filters: hero, enemy and attack-tile colors from color-blind-safe sets (based on Okabe-Ito).
+    // High contrast drops color altogether, for achromatopsia and low vision.
+    Palette Pal()
+    {
+        bool d = opt["dark"];
+        var p = d ? Dark : Light;
+        Color Pick(string light, string dark) => new(d ? dark : light);
+        return filter switch
+        {
+            1 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("D55E00", "F0803C"), Warn = Pick("F0E442", "5C5418") },
+            2 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("E69F00", "F5B041"), Warn = Pick("BFE3F7", "1F4A5E") },
+            3 => p with { Hero = Pick("00796B", "2EC4B6"), Enemy = Pick("D7191C", "FF4D4D"), Warn = Pick("B8E6E6", "1E4D4D") },
+            4 => d ? new(new("000000"), new("000000"), new("FFFFFF"), new("FFFFFF"), new("FFFFFF"), new("5E5E5E"), new("A6A6A6"))
+                   : new(new("FFFFFF"), new("FFFFFF"), new("000000"), new("000000"), new("000000"), new("9E9E9E"), new("595959")),
+            _ => p,
+        };
+    }
+
     void Apply()
     {
-        C = opt["dark"] ? Dark : Light;
+        C = Pal();
         synth.Volume = opt["sound"] ? 1 : 0;
     }
 
@@ -232,8 +260,9 @@ public partial class Game : Node2D
         var size = GetViewportRect().Size;
         W = size.X; H = size.Y;
         T = Math.Min(W / 9.4f, H / 14.5f);                          // 9-tile board plus room for the HUD
+        U = T / 57.4f;                                               // phones misreport their density, the board size is reliable
         CX = W / 2; CY = H / 2;
-        P = Mathf.Round(Math.Clamp(T * 1.05f, 48 * U, 72 * U));
+        P = Mathf.Round(T * 1.05f);
         if (opt["fancy"]) MakeBricks();
         if (state == State.Name) { nameInput.Position = NameBoxes.Position; nameInput.Size = NameBoxes.Size; }
 
@@ -256,7 +285,7 @@ public partial class Game : Node2D
 
     readonly HashSet<int> fingers = new();
     readonly HashSet<Key> held = new();
-    bool multi, keyFocus;
+    bool multi, keyFocus, consumed;
     int focus;
     Vector2 touchStart;
     static readonly Dictionary<Key, Dir> Keys = new()
@@ -272,14 +301,15 @@ public partial class Game : Node2D
             if (touch.Pressed)
             {
                 keyFocus = false;
-                if (state == State.Paused) { MenuTap(touch.Position); return; }
-                if (Live && PauseRect.HasPoint(touch.Position)) { Pause(); return; }
+                if (state == State.Paused) { MenuTap(touch.Position); consumed = true; return; }
+                if ((Live || state == State.Title) && PauseRect.HasPoint(touch.Position)) { Pause(); consumed = true; return; }
                 fingers.Add(touch.Index);
                 if (fingers.Count > 1) multi = true;                 // a second finger voids the whole gesture
                 else { multi = false; touchStart = touch.Position; }
                 return;
             }
             fingers.Remove(touch.Index);
+            if (consumed) { consumed = false; return; }              // this tap's press was a menu or gear tap
             if (state == State.Paused) return;
             if (state == State.Name) { if (SaveRect.HasPoint(touch.Position)) SaveName(); else nameInput.GrabFocus(); return; }
             if (state == State.Title || (state == State.Over && Wall - overAt > 0.8)) { Start(); return; }
@@ -305,23 +335,32 @@ public partial class Game : Node2D
 
     public override void _Notification(int what)
     {
-        if (what is (int)NotificationApplicationFocusOut or (int)NotificationApplicationPaused) { held.Clear(); Pause(); }
+        if (what is (int)NotificationApplicationFocusOut or (int)NotificationApplicationPaused) { held.Clear(); if (Live) Pause(); }
     }
 
     Rect2 PauseRect => new(10 * U, 10 * U, P, P);
 
     (Rect2 Win, Rect2[] Rows, Rect2 Resume) Menu()
     {
-        float w = Math.Min(300 * U, W * 0.86f), h = 418 * U, pad = 22 * U;
+        float w = Math.Min(300 * U, W * 0.86f), h = 506 * U, pad = 22 * U;
         var win = new Rect2(CX - w / 2, CY - h / 2, w, h);
-        var rows = Enumerable.Range(0, Options.Length)
+        var rows = Enumerable.Range(0, Options.Length + 1)
             .Select(i => new Rect2(win.Position.X + pad, win.Position.Y + 68 * U + i * 44 * U, w - 2 * pad, 44 * U)).ToArray();
         return (win, rows, new Rect2(win.Position.X + pad, win.End.Y - 70 * U, w - 2 * pad, 50 * U));
     }
 
+    Rect2 FilterBox(Rect2 row) => new(row.End.X - 150 * U, row.GetCenter().Y - 15 * U, 150 * U, 30 * U);
+
+    void CycleFilter(int step)
+    {
+        filter = (filter + step + Filters.Length) % Filters.Length;
+        Apply(); Save();
+    }
+
     void Activate(int i)
     {
-        if (i == Options.Length) { Resume(); return; }
+        if (i == Options.Length) { CycleFilter(1); return; }
+        if (i == Options.Length + 1) { Resume(); return; }
         var k = Options[i].Key;
         opt[k] = !opt[k];
         Apply(); Save();
@@ -331,16 +370,19 @@ public partial class Game : Node2D
     {
         var (_, rows, resume) = Menu();
         if (resume.HasPoint(p)) Resume();
-        for (int i = 0; i < rows.Length; i++) if (rows[i].HasPoint(p)) Activate(i);
+        for (int i = 0; i < Options.Length; i++) if (rows[i].HasPoint(p)) Activate(i);
+        var f = rows[Options.Length];
+        if (f.HasPoint(p)) CycleFilter(p.X < FilterBox(f).GetCenter().X && FilterBox(f).HasPoint(p) ? -1 : 1);   // left half of the box goes back
     }
 
     void MenuKey(Key k)
     {
-        int n = Options.Length + 1;
+        int n = Options.Length + 2;
         if (k is Key.Escape or Key.P) Resume();
         else if (k is Key.Up or Key.W) focus = (focus + n - 1) % n;
         else if (k is Key.Down or Key.S) focus = (focus + 1) % n;
         else if (k is Key.Enter or Key.KpEnter or Key.Space) Activate(focus);
+        else if (focus == Options.Length && k is Key.Left or Key.A or Key.Right or Key.D) CycleFilter(k is Key.Left or Key.A ? -1 : 1);
     }
 
     const string SavePath = "user://crossbeat.cfg";
@@ -351,9 +393,12 @@ public partial class Game : Node2D
         best = cfg.GetValue("best", "score", 0).AsInt32();
         bestBpm = cfg.GetValue("best", "bpm", 0).AsInt32();
         foreach (var (k, _) in Options) opt[k] = cfg.GetValue("settings", k, opt[k]).AsBool();
+        filter = Math.Clamp(cfg.GetValue("settings", "filter", 0).AsInt32(), 0, Filters.Length - 1);
         var names = cfg.GetValue("leaderboard", "names", Array.Empty<string>()).AsStringArray();
         var scores = cfg.GetValue("leaderboard", "scores", Array.Empty<int>()).AsInt32Array();
-        for (int i = 0; i < Math.Min(Math.Min(names.Length, scores.Length), BoardSize); i++) board.Add((names[i], scores[i]));
+        var bpms = cfg.GetValue("leaderboard", "bpms", Array.Empty<int>()).AsInt32Array();
+        for (int i = 0; i < Math.Min(Math.Min(names.Length, scores.Length), BoardSize); i++)
+            board.Add((names[i], scores[i], i < bpms.Length ? bpms[i] : 0));   // entries saved before BPM was tracked have none
     }
     void Save()
     {
@@ -361,8 +406,10 @@ public partial class Game : Node2D
         cfg.SetValue("best", "score", best);
         cfg.SetValue("best", "bpm", bestBpm);
         foreach (var (k, _) in Options) cfg.SetValue("settings", k, opt[k]);
+        cfg.SetValue("settings", "filter", filter);
         cfg.SetValue("leaderboard", "names", board.Select(b => b.Name).ToArray());
         cfg.SetValue("leaderboard", "scores", board.Select(b => b.Score).ToArray());
+        cfg.SetValue("leaderboard", "bpms", board.Select(b => b.Bpm).ToArray());
         cfg.Save(SavePath);
     }
 
@@ -532,27 +579,30 @@ public partial class Game : Node2D
         DrawSetTransform(Vector2.Zero);
 
         float top = CY - 4.5f * T, bottom = CY + 4.5f * T;
-        if (state == State.Title)
+        if (OnTitle)
         {
             Text("CROSSBEAT", CX, top - T * 1.25f, T * 0.85f, 700, C.Line);
             Text("Swipe to hit enemies next to you", CX, top - T * 0.5f, T * 0.36f, 500, C.Line);
             Text("Tap to start" + (best > 0 ? $"  ·  Best {best}" : ""), CX, bottom + T * 1.2f, T * 0.36f, 500, C.Line);
-            return;
         }
-        Text(score.ToString(), CX, top - T * 1.2f, T * 0.85f, 700, C.Line);
-        if (combo > 1) Text($"{combo}x combo", CX, top - T * 0.5f, T * 0.4f, 600, C.Line);
+        else
+        {
+            Text(score.ToString(), CX, top - T * 1.2f, T * 0.85f, 700, C.Line);
+            if (combo > 1) Text($"{combo}x combo", CX, top - T * 0.5f, T * 0.4f, 600, C.Line);
+            float hy = bottom + T * 0.35f + P / 2;
+            for (int i = 0; i < 3; i++) Heart(new Vector2(CX + (i - 1) * P * 1.3f, hy), P, i < lives);
+            Text($"{ShownBpm} BPM" + (lap > 0 ? $"  ·  Lap {lap + 1} ×{lap + 1}" : ""), CX, hy + P / 2 + T * 0.6f, T * 0.38f, 600, C.Line);
+        }
 
-        float hy = bottom + T * 0.35f + P / 2;
-        for (int i = 0; i < 3; i++) Heart(new Vector2(CX + (i - 1) * P * 1.3f, hy), P, i < lives);
-        Text($"{ShownBpm} BPM" + (lap > 0 ? $"  ·  Lap {lap + 1} ×{lap + 1}" : ""), CX, hy + P / 2 + T * 0.6f, T * 0.38f, 600, C.Line);
-
-        if (Live)                                                    // pause button, drawn like a board tile
+        if (Live || state == State.Title)                            // settings gear, drawn like a board tile
         {
             var r = PauseRect;
             Box(r, C.Tile, 3 * U);
             var c = r.GetCenter();
-            DrawRect(new Rect2(c.X - 8 * U, c.Y - 9 * U, 5 * U, 18 * U), C.Line);
-            DrawRect(new Rect2(c.X + 3 * U, c.Y - 9 * U, 5 * U, 18 * U), C.Line);
+            for (int i = 0; i < 8; i++)                              // teeth, then the body over them, then the hole
+                DrawLine(c, c + Vector2.FromAngle(i * Mathf.Tau / 8) * P * 0.3f, C.Line, P * 0.13f);
+            DrawCircle(c, P * 0.22f, C.Line);
+            DrawCircle(c, P * 0.09f, C.Tile);
         }
 
         // banners use the empty corner beside the cross, never over enemies
@@ -577,8 +627,8 @@ public partial class Game : Node2D
         {
             var (win, rows, resume) = Menu();
             Box(win, C.Bg, 3 * U);
-            Text("PAUSED", CX, win.Position.Y + 50 * U, 28 * U, 700, C.Line);
-            for (int i = 0; i < rows.Length; i++)
+            Text("SETTINGS", CX, win.Position.Y + 50 * U, 28 * U, 700, C.Line);
+            for (int i = 0; i < Options.Length; i++)
             {
                 var row = rows[i];
                 Text(Options[i].Label, row.Position.X, row.GetCenter().Y + 6 * U, 17 * U, 500, C.Line, HorizontalAlignment.Left);
@@ -589,11 +639,19 @@ public partial class Game : Node2D
                     DrawPolyline(new[] { c + new Vector2(-7, 0) * U, c + new Vector2(-2.5f, 4.5f) * U, c + new Vector2(7, -5) * U }, C.Hero, 4 * U);
                 if (keyFocus && focus == i) DrawRect(box.Grow(3.5f * U), C.Warn, false, 3 * U);
             }
+            var frow = rows[Options.Length];
+            var fbox = FilterBox(frow);
+            Text("Color filter", frow.Position.X, frow.GetCenter().Y + 6 * U, 17 * U, 500, C.Line, HorizontalAlignment.Left);
+            Box(fbox, C.Tile, 3 * U);
+            Text("<", fbox.Position.X + 13 * U, fbox.GetCenter().Y + 6 * U, 17 * U, 700, C.Line);
+            Text(">", fbox.End.X - 13 * U, fbox.GetCenter().Y + 6 * U, 17 * U, 700, C.Line);
+            Text(Filters[filter], fbox.GetCenter().X, fbox.GetCenter().Y + 5 * U, 14 * U, 600, C.Line);
+            if (keyFocus && focus == Options.Length) DrawRect(fbox.Grow(3.5f * U), C.Warn, false, 3 * U);
             Text($"Crossbeat by aargon v{ProjectSettings.GetSetting("application/config/version")}", CX, rows[^1].End.Y + 27 * U, 13 * U, 500, C.Muted);
             Text("Made with Godot and <3", CX, rows[^1].End.Y + 45 * U, 13 * U, 500, C.Muted);
             Box(resume, C.Hero, 3 * U);
-            Text("RESUME", CX, resume.GetCenter().Y + 6.5f * U, 18 * U, 700, C.Tile);
-            if (keyFocus && focus == Options.Length) DrawRect(resume.Grow(3.5f * U), C.Warn, false, 3 * U);
+            Text("CLOSE", CX, resume.GetCenter().Y + 6.5f * U, 18 * U, 700, C.Tile);
+            if (keyFocus && focus == Options.Length + 1) DrawRect(resume.Grow(3.5f * U), C.Warn, false, 3 * U);
         }
         var hi = Light.Warn;                                         // highlight on the dark overlays
         if (state == State.Name)
@@ -625,9 +683,10 @@ public partial class Game : Node2D
             {
                 float y = y0 + T * (2.45f + i * 0.42f);
                 var col = i == newRank ? hi : Colors.White;
-                Text($"{i + 1}.", CX - T * 1.3f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
-                Text(board[i].Name, CX - T * 1.1f, y, T * 0.3f, 600, col, HorizontalAlignment.Left);
-                Text(board[i].Score.ToString(), CX + T * 1.6f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
+                Text($"{i + 1}.", CX - T * 2.4f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
+                Text(board[i].Name, CX - T * 2.2f, y, T * 0.3f, 600, col, HorizontalAlignment.Left);
+                Text(board[i].Score.ToString(), CX + T * 0.6f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
+                if (board[i].Bpm > 0) Text($"at {board[i].Bpm}BPM", CX + T * 0.8f, y, T * 0.3f, 500, col, HorizontalAlignment.Left);
             }
             Text("Tap to retry", CX, y0 + T * 5.1f, T * 0.32f, 500, Colors.White);
         }
