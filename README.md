@@ -28,7 +28,7 @@ Made with Godot and <3.
 
 ## Install
 
-Download the file for your platform from the [latest release](https://github.com/aaronrzt/crossbeat/releases/latest) or from [itch.io](https://aargonmx.itch.io/crossbeat).
+Download the file for your platform from the [latest release](https://github.com/aargonmx/crossbeat/releases/latest) or from [itch.io](https://aargonmx.itch.io/crossbeat).
 
 | Platform | File | How |
 |---|---|---|
