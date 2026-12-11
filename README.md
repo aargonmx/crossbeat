@@ -34,3 +34,7 @@ Download the file for your platform from the [latest release](https://github.com
 |---|---|---|
 | Windows | `Crossbeat.exe` | Run it, nothing to install. If Windows SmartScreen warns about it, click **More info → Run anyway**. |
 | Android | `Crossbeat.apk` | Open it on your phone and allow installing from this source when asked. |
+
+## Privacy
+
+Crossbeat collects no data. See the [privacy policy](PRIVACY.md).
