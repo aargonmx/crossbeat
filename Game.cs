@@ -28,7 +28,7 @@ public partial class Game : Node2D
     readonly List<Enemy> enemies = new();
     readonly List<Beat> queue = new();
     readonly List<Fx> fx = new();
-    int score, best, bestBpm, peakBpm, lives, combo, beat, lap, lapB, lastB;
+    int score, best, bestBpm, bestLap, endBpm, endLap, lives, combo, beat, lap, lapB, lastB;
     double bpm, nextBeat, lastT = double.NaN, lastSpb, lapT = -9, shake, overAt, countT, countSpb = 1;
     double now;
     double Wall => Time.GetTicksUsec() / 1e6;
@@ -77,7 +77,7 @@ public partial class Game : Node2D
     void Start()
     {
         enemies.Clear(); queue.Clear(); fx.Clear();
-        score = 0; lives = 4; combo = 0; bpm = 90; beat = 0; shake = 0; lap = 0; lapB = 0; lapT = -9; peakBpm = 0;
+        score = 0; lives = 4; combo = 0; bpm = 90; beat = 0; shake = 0; lap = 0; lapB = 0; lapT = -9;
         lastT = double.NaN; lastSpb = 0;
         nextBeat = synth.Clock + 0.3;
         state = State.Play;
@@ -160,15 +160,16 @@ public partial class Game : Node2D
         if (lives <= 0)
         {
             overAt = Wall; newRank = -1;
+            endBpm = ShownBpm; endLap = now >= lapT ? lap : lap - 1;        // lap is bumped when booked, ahead of being heard
+            if ((endLap, endBpm).CompareTo((bestLap, bestBpm)) > 0) { (bestLap, bestBpm) = (endLap, endBpm); Save(); }
             if (MakesBoard) AskName(); else state = State.Over;
-            if (peakBpm > bestBpm) { bestBpm = peakBpm; Save(); }
         }
     }
 
     // Arcade-style high score table: top 5 on this device, under names of up to 4 letters or digits.
     // An invisible text field over the four boxes does the typing, so phones open their on-screen keyboard.
     const int BoardSize = 5;
-    readonly List<(string Name, int Score, int Bpm)> board = new();   // Bpm = the run's peak tempo
+    readonly List<(string Name, int Score, int Bpm, int Lap)> board = new();   // Bpm and Lap = where the run ended
     LineEdit nameInput;
     int newRank = -1;
     bool MakesBoard => score > 0 && (board.Count < BoardSize || score > board[^1].Score);
@@ -188,7 +189,7 @@ public partial class Game : Node2D
         if (nameInput.Text.Length == 0 || Wall - overAt < 0.8) return;   // a tap meant for the game doesn't save by accident
         newRank = board.FindIndex(b => score > b.Score);
         if (newRank < 0) newRank = board.Count;
-        board.Insert(newRank, (nameInput.Text, score, peakBpm));
+        board.Insert(newRank, (nameInput.Text, score, endBpm, endLap));
         if (board.Count > BoardSize) board.RemoveAt(BoardSize);
         nameInput.ReleaseFocus(); nameInput.Hide();
         state = State.Over; overAt = Wall;
@@ -270,6 +271,27 @@ public partial class Game : Node2D
         };
     }
 
+    static string LapTag(int l) => l > 0 ? $" (LAP {l + 1})" : "";
+
+    // Each lap tints the background: soft in light mode, barely there in dark. Hues steer clear of each filter's
+    // hero, enemy and attack colors and step in lightness too, so color-blind players still see the change.
+    static readonly int[][] LapHues =
+    {
+        new[] { 150, 265, 25, 205 },                                 // mint, lavender, peach, sky
+        new[] { 205, 45, 265, 180 },
+        new[] { 205, 45, 265, 180 },
+        new[] { 340, 160, 280, 40 },
+    };
+    static readonly float[] LapV = { 0.93f, 0.89f, 0.96f, 0.91f };
+    Color LapBg(int l)
+    {
+        int f = choice["filter"];
+        if (l <= 0 || f >= LapHues.Length) return C.Bg;              // high contrast stays black and white
+        int i = (l - 1) % LapV.Length;
+        return opt["dark"] ? Color.FromHsv(LapHues[f][i] / 360f, 0.3f, LapV[i] * 0.13f)
+                           : Color.FromHsv(LapHues[f][i] / 360f, 0.1f, LapV[i]);
+    }
+
     void Apply()
     {
         C = Pal(opt["dark"]);
@@ -299,7 +321,7 @@ public partial class Game : Node2D
             while (queue.Count > 0 && queue[0].T <= now)
             {
                 var q = queue[0]; queue.RemoveAt(0);
-                lastT = q.T; lastSpb = q.Spb; lastB = q.B; peakBpm = Math.Max(peakBpm, ShownBpm);
+                lastT = q.T; lastSpb = q.Spb; lastB = q.B;
                 Step(q.B, q.T);
             }
             ResolveHits();
@@ -434,11 +456,13 @@ public partial class Game : Node2D
         if (cfg.GetValue("save", "version", 1).AsInt32() < SaveVersion) { Save(); return; }
         best = cfg.GetValue("best", "score", 0).AsInt32();
         bestBpm = cfg.GetValue("best", "bpm", 0).AsInt32();
+        bestLap = cfg.GetValue("best", "lap", 0).AsInt32();
         var names = cfg.GetValue("leaderboard", "names", Array.Empty<string>()).AsStringArray();
         var scores = cfg.GetValue("leaderboard", "scores", Array.Empty<int>()).AsInt32Array();
         var bpms = cfg.GetValue("leaderboard", "bpms", Array.Empty<int>()).AsInt32Array();
+        var laps = cfg.GetValue("leaderboard", "laps", Array.Empty<int>()).AsInt32Array();
         for (int i = 0; i < Math.Min(Math.Min(names.Length, scores.Length), BoardSize); i++)
-            board.Add((names[i], scores[i], i < bpms.Length ? bpms[i] : 0));   // entries saved before BPM was tracked have none
+            board.Add((names[i], scores[i], i < bpms.Length ? bpms[i] : 0, i < laps.Length ? laps[i] : 0));   // entries saved before BPM was tracked have none
     }
     void Save()
     {
@@ -446,11 +470,13 @@ public partial class Game : Node2D
         cfg.SetValue("save", "version", SaveVersion);
         cfg.SetValue("best", "score", best);
         cfg.SetValue("best", "bpm", bestBpm);
+        cfg.SetValue("best", "lap", bestLap);
         foreach (var (k, _) in Options) cfg.SetValue("settings", k, opt[k]);
         foreach (var (k, _, _, _) in Choices) cfg.SetValue("settings", k, choice[k]);
         cfg.SetValue("leaderboard", "names", board.Select(b => b.Name).ToArray());
         cfg.SetValue("leaderboard", "scores", board.Select(b => b.Score).ToArray());
         cfg.SetValue("leaderboard", "bpms", board.Select(b => b.Bpm).ToArray());
+        cfg.SetValue("leaderboard", "laps", board.Select(b => b.Lap).ToArray());
         cfg.Save(SavePath);
     }
 
@@ -575,7 +601,9 @@ public partial class Game : Node2D
         if (T <= 0) return;                                          // first frame draws before _Process has measured the screen
         double wall = Wall;
         bool fancy = opt["fancy"];
-        DrawRect(new Rect2(0, 0, W, H), C.Bg);
+        var bg = LapBg(lap);
+        if (lap > 0 && now < lapT + 60 / bpm) bg = LapBg(lap - 1).Lerp(bg, (float)Math.Max(0, (now - lapT) * bpm / 60));   // one-beat fade
+        DrawRect(new Rect2(0, 0, W, H), bg);
         shakeOff = Vector2.Zero;
         if (shake > 0)
         {
@@ -777,7 +805,7 @@ public partial class Game : Node2D
             float y0 = H / 2 - T * 2.6f;
             Text("GAME OVER", CX, y0, T * 0.6f, 700, Colors.White);
             Text($"Score {score}  ·  Best {best}", CX, y0 + T * 0.65f, T * 0.32f, 500, Colors.White);
-            Text($"BPM {ShownBpm}  ·  Best {bestBpm}" + (lap > 0 ? $"  ·  Lap {lap + 1}" : ""), CX, y0 + T * 1.1f, T * 0.32f, 500, Colors.White);
+            Text($"BPM {endBpm}{LapTag(endLap)}  ·  Best {bestBpm}{LapTag(bestLap)}", CX, y0 + T * 1.1f, T * 0.32f, 500, Colors.White);
             Text("HIGH SCORES", CX, y0 + T * 1.9f, T * 0.32f, 700, Colors.White);
             if (board.Count == 0) Text("No scores yet", CX, y0 + T * 2.45f, T * 0.3f, 500, Colors.White);
             for (int i = 0; i < board.Count; i++)
@@ -787,7 +815,7 @@ public partial class Game : Node2D
                 Text($"{i + 1}.", CX - T * 2.4f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
                 Text(board[i].Name, CX - T * 2.2f, y, T * 0.3f, 600, col, HorizontalAlignment.Left);
                 Text(board[i].Score.ToString(), CX + T * 0.6f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
-                if (board[i].Bpm > 0) Text($"at {board[i].Bpm}BPM", CX + T * 0.8f, y, T * 0.3f, 500, col, HorizontalAlignment.Left);
+                if (board[i].Bpm > 0) Text($"at {board[i].Bpm}BPM{LapTag(board[i].Lap)}", CX + T * 0.8f, y, T * 0.3f, 500, col, HorizontalAlignment.Left);
             }
             Text("Tap to retry", CX, y0 + T * 5.1f, T * 0.32f, 500, Colors.White);
         }
