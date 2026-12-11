@@ -19,7 +19,7 @@ public sealed class Synth
     public Synth(AudioStreamPlayer player)
     {
         this.player = player;
-        player.Stream = new AudioStreamGenerator { MixRate = Rate, BufferLength = 0.05f };
+        player.Stream = new AudioStreamGenerator { MixRate = Rate, BufferLength = 0.025f };   // ~2048 frames: Godot rounds the ring buffer up to a power of two
         player.Play();
         playback = (AudioStreamGeneratorPlayback)player.GetStreamPlayback();
     }

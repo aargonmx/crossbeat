@@ -181,6 +181,14 @@ public partial class Game : Node2D
         Save();
     }
 
+    void TrySwipe(Vector2 p)
+    {
+        var d = p - touchStart;
+        if (swiped || state != State.Play || d.Length() < Math.Max(20 * U, T * 0.4f)) return;
+        swiped = true;
+        Swing(Math.Abs(d.X) > Math.Abs(d.Y) ? (d.X > 0 ? Dir.Right : Dir.Left) : (d.Y > 0 ? Dir.Down : Dir.Up));
+    }
+
     void Swing(Dir dir)
     {
         if (state != State.Play) return;
@@ -284,7 +292,7 @@ public partial class Game : Node2D
 
     readonly HashSet<int> fingers = new();
     readonly HashSet<Key> held = new();
-    bool multi, keyFocus, consumed;
+    bool multi, keyFocus, consumed, swiped;
     int focus;
     Vector2 touchStart;
     static readonly Dictionary<Key, Dir> Keys = new()
@@ -304,7 +312,7 @@ public partial class Game : Node2D
                 if ((Live || state == State.Title) && PauseRect.HasPoint(touch.Position)) { Pause(); consumed = true; return; }
                 fingers.Add(touch.Index);
                 if (fingers.Count > 1) multi = true;                 // a second finger voids the whole gesture
-                else { multi = false; touchStart = touch.Position; }
+                else { multi = false; swiped = false; touchStart = touch.Position; }
                 return;
             }
             fingers.Remove(touch.Index);
@@ -312,11 +320,10 @@ public partial class Game : Node2D
             if (state == State.Paused) return;
             if (state == State.Name) { if (SaveRect.HasPoint(touch.Position)) SaveName(); else nameInput.GrabFocus(); return; }
             if (state == State.Title || (state == State.Over && Wall - overAt > 0.8)) { Start(); return; }
-            if (multi) return;
-            var d = touch.Position - touchStart;
-            if (d.Length() < Math.Max(20 * U, T * 0.4f)) return;
-            Swing(Math.Abs(d.X) > Math.Abs(d.Y) ? (d.X > 0 ? Dir.Right : Dir.Left) : (d.Y > 0 ? Dir.Down : Dir.Up));
+            if (!multi) TrySwipe(touch.Position);                   // a flick too quick to report any drag
         }
+        else if (e is InputEventScreenDrag drag && !multi && fingers.Count == 1)
+            TrySwipe(drag.Position);                                 // swing as soon as the finger has moved far enough, not on lift
         else if (e is InputEventKey key)
         {
             if (!key.Pressed) { held.Remove(key.Keycode); return; }
@@ -487,11 +494,17 @@ public partial class Game : Node2D
     void Stick(Vector2 c, float s, Color color, float lean = 0)
     {
         float lw = Math.Max(2 * U, s * 0.08f);
+        void Limb(Vector2 from, Vector2 to)                          // round caps: Godot lines only have square ends
+        {
+            DrawLine(c + from, c + to, color, lw, true);
+            DrawCircle(c + from, lw / 2, color, true, -1, true);
+            DrawCircle(c + to, lw / 2, color, true, -1, true);
+        }
         DrawArc(c + new Vector2(lean, -s * 0.28f), s * 0.12f, 0, Mathf.Tau, 24, color, lw, true);
-        DrawLine(c + new Vector2(lean, -s * 0.16f), c + new Vector2(0, s * 0.12f), color, lw, true);
-        DrawLine(c + new Vector2(-s * 0.2f, -s * 0.05f), c + new Vector2(s * 0.2f + lean, -s * 0.05f), color, lw, true);
-        DrawLine(c + new Vector2(0, s * 0.12f), c + new Vector2(-s * 0.14f, s * 0.34f), color, lw, true);
-        DrawLine(c + new Vector2(0, s * 0.12f), c + new Vector2(s * 0.14f, s * 0.34f), color, lw, true);
+        Limb(new(lean, -s * 0.16f), new(0, s * 0.12f));
+        Limb(new(-s * 0.2f, -s * 0.05f), new(s * 0.2f + lean, -s * 0.05f));
+        Limb(new(0, s * 0.12f), new(-s * 0.14f, s * 0.34f));
+        Limb(new(0, s * 0.12f), new(s * 0.14f, s * 0.34f));
     }
 
     void Heart(Vector2 c, float s, bool full)
