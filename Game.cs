@@ -7,9 +7,9 @@ using System.Linq;
 public partial class Game : Node2D
 {
     // Warn = attack-tile highlight, Muted = whiffs and lost hearts
-    sealed record Palette(Color Bg, Color Tile, Color Line, Color Hero, Color Enemy, Color Warn, Color Muted);
-    static readonly Palette Light = new(new("F2EDE4"), new("FFFDF8"), new("1D1B19"), new("2F4BE0"), new("E0402A"), new("FFD866"), new("8A847B"));
-    static readonly Palette Dark = new(new("15161A"), new("23252B"), new("E9E4DA"), new("6C86FF"), new("FF5A47"), new("6B5718"), new("7D7A74"));
+    sealed record Palette(Color Bg, Color Tile, Color Line, Color Hero, Color Enemy, Color Warn, Color Muted, Color Slow);
+    static readonly Palette Light = new(new("F2EDE4"), new("FFFDF8"), new("1D1B19"), new("2F4BE0"), new("E0402A"), new("FFD866"), new("8A847B"), new("8E44D9"));
+    static readonly Palette Dark = new(new("15161A"), new("23252B"), new("E9E4DA"), new("6C86FF"), new("FF5A47"), new("6B5718"), new("7D7A74"), new("B98CFF"));
     Palette C = Light;
 
     const int MaxBpm = 300;                                          // past this, a new lap starts
@@ -18,7 +18,7 @@ public partial class Game : Node2D
     enum Dir { Up, Down, Left, Right }
     enum State { Title, Play, Paused, Ready, Name, Over }            // Ready = GET READY count-in after a pause, Name = high score entry
 
-    sealed class Enemy { public Dir Dir; public int D, From; public double T; }
+    sealed class Enemy { public Dir Dir; public int D, From, Next, Due; public bool Slow; public double T; }
     sealed record Beat(double T, int B, double Spb);
     sealed class Fx { public Dir Dir; public double T; public bool Hit, Poof; }
 
@@ -137,17 +137,25 @@ public partial class Game : Node2D
     // Hit window is centered on the beat: a swing up to Grace early or late still counts.
     double Grace => Math.Min(0.12, 0.35 * 60 / bpm);
     double NextStepT => queue.Count > 0 ? queue[0].T : nextBeat;
+    int NextStepB => queue.Count > 0 ? queue[0].B : beat;
+    int LapAt(double t) => t >= lapT ? lap : lap - 1;               // lap is bumped when booked, ahead of being heard
     int ShownBpm => (int)Math.Round(lastSpb > 0 ? 60 / lastSpb : bpm);   // tempo of the beat being heard, not the one booked ahead
     int CountDots => (int)Math.Clamp(Math.Floor((now - countT) / countSpb) + 1, 0, 4);
 
     void Step(int b, double t)
     {
-        foreach (var e in enemies) { e.From = e.D; e.D--; e.T = t; }
+        foreach (var e in enemies.Where(e => e.Next <= b)) { e.From = e.D; e.D--; e.T = t; e.Next = b + (e.Slow ? 2 : 1); }
         if (b < 2) return;
         // fewer empty beats past 200 BPM
         double p = Math.Min(0.8, 0.35 + b * 0.004) + 0.15 * Math.Clamp((ShownBpm - 200) / 100.0, 0, 1);
-        if (GD.Randf() < p)
-            enemies.Add(new Enemy { Dir = (Dir)GD.RandRange(0, 3), D = Arm, From = Arm + 1, T = t });
+        if (GD.Randf() >= p) return;
+        // from lap 2 some enemies step every other beat; nothing spawns behind one, and only one enemy at a time
+        // stands on an attack tile (Due = its first beat there, a slow one stays two)
+        bool slow = LapAt(t) > 0 && GD.Randf() < 0.2f;
+        int every = slow ? 2 : 1, due = b + every * (Arm - 1);
+        var free = Enum.GetValues<Dir>().Where(d => !enemies.Any(e => e.Slow && e.Dir == d)).ToArray();
+        if (free.Length == 0 || enemies.Any(e => due <= e.Due + (e.Slow ? 1 : 0) && e.Due <= due + every - 1)) return;
+        enemies.Add(new Enemy { Dir = free[GD.RandRange(0, free.Length - 1)], D = Arm, From = Arm + 1, T = t, Next = b + every, Due = due, Slow = slow });
     }
 
     // An enemy that reaches the player only hurts once the late window has passed.
@@ -160,7 +168,7 @@ public partial class Game : Node2D
         if (lives <= 0)
         {
             overAt = Wall; newRank = -1;
-            endBpm = ShownBpm; endLap = now >= lapT ? lap : lap - 1;        // lap is bumped when booked, ahead of being heard
+            endBpm = ShownBpm; endLap = LapAt(now);
             if ((endLap, endBpm).CompareTo((bestLap, bestBpm)) > 0) { (bestLap, bestBpm) = (endLap, endBpm); Save(); }
             if (MakesBoard) AskName(); else state = State.Over;
         }
@@ -208,8 +216,8 @@ public partial class Game : Node2D
     {
         if (state != State.Play) return;
         // reach: tile 1, plus tile 2 if the beat that brings it in is within the early window
-        int reach = NextStepT - now <= Grace ? 2 : 1;
-        var target = enemies.Where(e => e.Dir == dir && e.D <= reach).OrderBy(e => e.D).FirstOrDefault();
+        bool early = NextStepT - now <= Grace;
+        var target = enemies.Where(e => e.Dir == dir && (e.D <= 1 || early && e.D == 2 && e.Next <= NextStepB)).OrderBy(e => e.D).FirstOrDefault();
         fx.Add(new Fx { Dir = dir, T = Wall, Hit = target != null });
         if (target == null) { combo = 0; return; }
         enemies.Remove(target);
@@ -262,11 +270,11 @@ public partial class Game : Node2D
         Color Pick(string light, string dark) => new(d ? dark : light);
         return choice["filter"] switch
         {
-            1 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("D55E00", "F0803C"), Warn = Pick("F0E442", "5C5418") },
-            2 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("E69F00", "F5B041"), Warn = Pick("BFE3F7", "1F4A5E") },
-            3 => p with { Hero = Pick("00796B", "2EC4B6"), Enemy = Pick("D7191C", "FF4D4D"), Warn = Pick("B8E6E6", "1E4D4D") },
-            4 => d ? new(new("000000"), new("000000"), new("FFFFFF"), new("FFFFFF"), new("FFFFFF"), new("5E5E5E"), new("A6A6A6"))
-                   : new(new("FFFFFF"), new("FFFFFF"), new("000000"), new("000000"), new("000000"), new("9E9E9E"), new("595959")),
+            1 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("D55E00", "F0803C"), Warn = Pick("F0E442", "5C5418"), Slow = Pick("CC79A7", "E3A3C7") },
+            2 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("E69F00", "F5B041"), Warn = Pick("BFE3F7", "1F4A5E"), Slow = Pick("CC79A7", "E3A3C7") },
+            3 => p with { Hero = Pick("00796B", "2EC4B6"), Enemy = Pick("D7191C", "FF4D4D"), Warn = Pick("B8E6E6", "1E4D4D"), Slow = Pick("5C3A1E", "C49A6C") },
+            4 => d ? new(new("000000"), new("000000"), new("FFFFFF"), new("FFFFFF"), new("FFFFFF"), new("5E5E5E"), new("A6A6A6"), new("FFFFFF"))
+                   : new(new("FFFFFF"), new("FFFFFF"), new("000000"), new("000000"), new("000000"), new("9E9E9E"), new("595959"), new("000000")),
             _ => p,
         };
     }
@@ -568,7 +576,8 @@ public partial class Game : Node2D
         DrawRect(r.Grow(-border / 2), C.Line, false, border);
     }
 
-    void Stick(Vector2 c, float s, Color color, float lean = 0)
+    // full = filled head; raise lifts the right foot (0..1), or the left one when negative
+    void Stick(Vector2 c, float s, Color color, float lean = 0, bool full = false, float raise = 0)
     {
         float lw = Math.Max(2 * U, s * 0.08f);
         void Limb(Vector2 from, Vector2 to)                          // round caps: Godot lines only have square ends
@@ -577,11 +586,13 @@ public partial class Game : Node2D
             DrawCircle(c + from, lw / 2, color, true, -1, true);
             DrawCircle(c + to, lw / 2, color, true, -1, true);
         }
-        DrawArc(c + new Vector2(lean, -s * 0.28f), s * 0.12f, 0, Mathf.Tau, 24, color, lw, true);
+        if (full) DrawCircle(c + new Vector2(lean, -s * 0.28f), s * 0.12f + lw / 2, color, true, -1, true);
+        else DrawArc(c + new Vector2(lean, -s * 0.28f), s * 0.12f, 0, Mathf.Tau, 24, color, lw, true);
         Limb(new(lean, -s * 0.16f), new(0, s * 0.12f));
         Limb(new(-s * 0.2f, -s * 0.05f), new(s * 0.2f + lean, -s * 0.05f));
-        Limb(new(0, s * 0.12f), new(-s * 0.14f, s * 0.34f));
-        Limb(new(0, s * 0.12f), new(s * 0.14f, s * 0.34f));
+        float l = Math.Max(0, -raise), r = Math.Max(0, raise);
+        Limb(new(0, s * 0.12f), new(-s * (0.14f + l * 0.08f), s * (0.34f - l * 0.16f)));
+        Limb(new(0, s * 0.12f), new(s * (0.14f + r * 0.08f), s * (0.34f - r * 0.16f)));
     }
 
     void Heart(Vector2 c, float s, bool full)
@@ -636,8 +647,11 @@ public partial class Game : Node2D
             foreach (var e in enemies)
             {
                 float k = (float)Math.Clamp((now - e.T) / Math.Min(0.12, 24 / bpm), 0, 1);
-                var pos = Tile(e.Dir, e.From).Lerp(Tile(e.Dir, e.D), k) - new Vector2(0, Mathf.Sin(k * Mathf.Pi) * T * 0.25f);
-                if (fancy) Sprite("enemy", pos, T * 0.9f); else Stick(pos, T * 0.9f, C.Enemy);
+                var pos = Tile(e.Dir, e.From).Lerp(Tile(e.Dir, e.D), k) - new Vector2(0, Mathf.Sin(k * Mathf.Pi) * T * (e.Slow ? 0.1f : 0.25f));
+                if (!e.Slow) { if (fancy) Sprite("enemy", pos, T * 0.9f); else Stick(pos, T * 0.9f, C.Enemy); continue; }
+                // a slow enemy lifts a foot on the beat it skips, then steps on the next; feet take turns
+                float lift = lastB == e.Next - 1 ? (float)Math.Clamp((now - lastT) / 0.08, 0, 1) : 0;
+                if (fancy) Sprite("enemy", pos, T * 1.25f); else Stick(pos, T * 1.25f, C.Slow, 0, true, e.D % 2 == 0 ? lift : -lift);
             }
             fx.RemoveAll(f => wall - f.T >= 0.25);
             foreach (var f in fx)
