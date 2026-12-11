@@ -28,7 +28,7 @@ public partial class Game : Node2D
     readonly List<Enemy> enemies = new();
     readonly List<Beat> queue = new();
     readonly List<Fx> fx = new();
-    int score, best, bestBpm, bestLap, endBpm, endLap, lives, combo, beat, lap, lapB, lastB;
+    int score, best, bestBpm, bestLap, endBpm, endLap, unlocked, startLap, lives, combo, beat, lap, lapB, lastB;
     double bpm, nextBeat, lastT = double.NaN, lastSpb, lapT = -9, shake, overAt, countT, countSpb = 1;
     double now;
     double Wall => Time.GetTicksUsec() / 1e6;
@@ -77,11 +77,15 @@ public partial class Game : Node2D
     void Start()
     {
         enemies.Clear(); queue.Clear(); fx.Clear();
-        score = 0; lives = 4; combo = 0; bpm = 90; beat = 0; shake = 0; lap = 0; lapB = 0; lapT = -9;
+        score = 0; lives = 4; combo = 0; beat = 0; shake = 0; lapB = 0; lapT = -9;
+        lap = startLap; skipped = lap > 0; bpm = LapBpm(lap);
         lastT = double.NaN; lastSpb = 0;
         nextBeat = synth.Clock + 0.3;
         state = State.Play;
     }
+
+    bool skipped;                                                    // started past lap 1: no high scores
+    static double LapBpm(int l) => l > 0 ? Math.Min(240, 150 + 15 * (l - 1)) : 90;
 
     // Synth callback: book every beat that starts before `until`.
     void Book(double until)
@@ -97,7 +101,7 @@ public partial class Game : Node2D
             if (bpm > MaxBpm)
             {
                 lap++; lapB = beat; lapT = nextBeat;
-                bpm = Math.Min(240, 150 + 15 * (lap - 1));
+                bpm = LapBpm(lap);
             }
         }
     }
@@ -169,7 +173,7 @@ public partial class Game : Node2D
         {
             overAt = Wall; newRank = -1;
             endBpm = ShownBpm; endLap = LapAt(now);
-            if ((endLap, endBpm).CompareTo((bestLap, bestBpm)) > 0) { (bestLap, bestBpm) = (endLap, endBpm); Save(); }
+            if (!skipped && (endLap, endBpm).CompareTo((bestLap, bestBpm)) > 0) { (bestLap, bestBpm) = (endLap, endBpm); Save(); }
             if (MakesBoard) AskName(); else state = State.Over;
         }
     }
@@ -180,7 +184,7 @@ public partial class Game : Node2D
     readonly List<(string Name, int Score, int Bpm, int Lap)> board = new();   // Bpm and Lap = where the run ended
     LineEdit nameInput;
     int newRank = -1;
-    bool MakesBoard => score > 0 && (board.Count < BoardSize || score > board[^1].Score);
+    bool MakesBoard => !skipped && score > 0 && (board.Count < BoardSize || score > board[^1].Score);
     Rect2 NameBoxes => new(CX - T * 2.1f, H / 2 - T * 0.45f, T * 4.2f, T * 0.9f);
     Rect2 SaveRect => new(CX - T * 1.5f, H / 2 + T, T * 3, T * 0.8f);
 
@@ -224,7 +228,7 @@ public partial class Game : Node2D
         combo++; score += 10 * Mult; SfxHit();
         if (opt["haptics"]) Input.VibrateHandheld(25);
         if (opt["particles"]) fx.Add(new Fx { Dir = dir, T = Wall, Poof = true });
-        if (score > best) { best = score; Save(); }
+        if (!skipped && score > best) { best = score; Save(); }
     }
 
     // The settings menu opens from the gear during play (pausing it) or on the title screen.
@@ -333,6 +337,7 @@ public partial class Game : Node2D
                 Step(q.B, q.T);
             }
             ResolveHits();
+            if (LapAt(now) > unlocked) { unlocked = startLap = LapAt(now); Save(); }
         }
         QueueRedraw();
     }
@@ -371,7 +376,8 @@ public partial class Game : Node2D
                 if (!swiped && !multi && PauseRect.HasPoint(touch.Position)) { Pause(); return; }
             }
             if (state == State.Name) { if (SaveRect.HasPoint(touch.Position)) SaveName(); else nameInput.GrabFocus(); return; }
-            if (state == State.Title || (state == State.Over && Wall - overAt > 0.8)) { Start(); return; }
+            if (state == State.Title) { if (!PickLap(touch.Position)) Start(); return; }
+            if (state == State.Over && Wall - overAt > 0.8) { state = State.Title; return; }
             if (!multi) TrySwipe(touch.Position);                   // a flick too quick to report any drag
         }
         else if (e is InputEventScreenDrag drag && !multi && fingers.Count == 1)
@@ -384,7 +390,12 @@ public partial class Game : Node2D
             if (state == State.Paused) { MenuKey(key.Keycode); return; }
             if (state == State.Name) return;                         // the name field takes the typing
             if (key.Keycode is Key.Escape or Key.P) { Pause(); return; }
-            if (!Live) { if (key.Keycode is Key.Space or Key.Enter && (state == State.Title || Wall - overAt > 0.8)) Start(); return; }
+            if (!Live)
+            {
+                if (state == State.Title && unlocked > 0 && Keys.TryGetValue(key.Keycode, out var d) && d is Dir.Left or Dir.Right) ShiftLap(d == Dir.Left ? -1 : 1);
+                else if (key.Keycode is Key.Space or Key.Enter) { if (state == State.Title) Start(); else if (Wall - overAt > 0.8) state = State.Title; }
+                return;
+            }
             if (!Keys.TryGetValue(key.Keycode, out var dir)) return;
             held.Add(key.Keycode);
             if (held.Count == 1) Swing(dir);                         // ignored while another direction key is held
@@ -403,6 +414,33 @@ public partial class Game : Node2D
         2 => new(BX + 4.5f * T - P, BY - 4.5f * T, P, P),
         _ => new(10 * U, 10 * U, P, P),
     };
+
+    // starting lap picker on the title, under the best score, with the text centered below it
+    (Rect2 Box, Rect2 Redo, Vector2 Note, float Width) LapPicker()
+    {
+        float bottom = BY + 4.5f * T;
+        bool below = BY - 4.5f * T - T * 1.9f >= 0;
+        float x = below ? CX : side == 0 ? (BX - 4.5f * T) / 2 : HX, w = below ? W * 0.9f : (side == 0 ? BX - 4.5f * T : W / 2) * 0.85f;
+        float y = below ? bottom + Math.Min(T * 2.05f, (H - bottom) * 0.58f) : CY + T * 2.05f;
+        float bw = T * 3, s = T * 0.6f, g = T * 0.15f, x0 = x - (bw + g + s) / 2;
+        return (new(x0, y - s / 2, bw, s), new(x0 + bw + g, y - s / 2, s, s), new(x, y + s / 2 + T * 0.42f), w);
+    }
+
+    void ShiftLap(int step)
+    {
+        startLap = (startLap + step + unlocked + 1) % (unlocked + 1);
+        Save();
+    }
+
+    bool PickLap(Vector2 p)
+    {
+        if (unlocked == 0) return false;
+        var (box, redo, _, _) = LapPicker();
+        if (redo.Grow(T * 0.1f).HasPoint(p)) { startLap = 0; Save(); }
+        else if (box.Grow(T * 0.1f).HasPoint(p)) ShiftLap(p.X < box.GetCenter().X ? -1 : 1);
+        else return false;
+        return true;
+    }
 
     (Rect2 Win, Rect2[] Rows, Rect2 Resume) Menu()
     {
@@ -463,6 +501,8 @@ public partial class Game : Node2D
         foreach (var (k, _, _, values) in Choices) choice[k] = Math.Clamp(cfg.GetValue("settings", k, 0).AsInt32(), 0, values.Length - 1);
         if (cfg.GetValue("save", "version", 1).AsInt32() < SaveVersion) { Save(); return; }
         best = cfg.GetValue("best", "score", 0).AsInt32();
+        unlocked = cfg.GetValue("progress", "unlocked", 0).AsInt32();
+        startLap = Math.Clamp(cfg.GetValue("progress", "start", 0).AsInt32(), 0, unlocked);
         bestBpm = cfg.GetValue("best", "bpm", 0).AsInt32();
         bestLap = cfg.GetValue("best", "lap", 0).AsInt32();
         var names = cfg.GetValue("leaderboard", "names", Array.Empty<string>()).AsStringArray();
@@ -479,6 +519,8 @@ public partial class Game : Node2D
         cfg.SetValue("best", "score", best);
         cfg.SetValue("best", "bpm", bestBpm);
         cfg.SetValue("best", "lap", bestLap);
+        cfg.SetValue("progress", "unlocked", unlocked);
+        cfg.SetValue("progress", "start", startLap);
         foreach (var (k, _) in Options) cfg.SetValue("settings", k, opt[k]);
         foreach (var (k, _, _, _) in Choices) cfg.SetValue("settings", k, choice[k]);
         cfg.SetValue("leaderboard", "names", board.Select(b => b.Name).ToArray());
@@ -612,8 +654,8 @@ public partial class Game : Node2D
         if (T <= 0) return;                                          // first frame draws before _Process has measured the screen
         double wall = Wall;
         bool fancy = opt["fancy"];
-        var bg = LapBg(lap);
-        if (lap > 0 && now < lapT + 60 / bpm) bg = LapBg(lap - 1).Lerp(bg, (float)Math.Max(0, (now - lapT) * bpm / 60));   // one-beat fade
+        var bg = LapBg(OnTitle ? startLap : lap);
+        if (!OnTitle && lap > 0 && now < lapT + 60 / bpm) bg = LapBg(lap - 1).Lerp(bg, (float)Math.Max(0, (now - lapT) * bpm / 60));   // one-beat fade
         DrawRect(new Rect2(0, 0, W, H), bg);
         shakeOff = Vector2.Zero;
         if (shake > 0)
@@ -700,7 +742,7 @@ public partial class Game : Node2D
             {
                 Text("CROSSBEAT", CX, top - T * 1.25f, T * 0.85f, 700, C.Line);
                 Text("Swipe to hit enemies next to you", CX, top - T * 0.5f, T * 0.36f, 500, C.Line);
-                Text(best1, CX, bottom + T * 1.2f, T * 0.36f, 500, C.Line);
+                Text(best1, CX, bottom + Math.Min(T * 1.2f, (H - bottom) * 0.3f), T * 0.36f, 500, C.Line);
             }
             else                                                     // landscape: beside the board
             {
@@ -708,6 +750,24 @@ public partial class Game : Node2D
                 Text("CROSSBEAT", x, CY - T * 0.7f, Fit("CROSSBEAT", 700, T * 0.85f, w), 700, C.Line);
                 Text("Swipe to hit enemies next to you", x, CY, Fit("Swipe to hit enemies next to you", 500, T * 0.36f, w), 500, C.Line);
                 Text(best1, x, CY + T * 1.2f, Fit(best1, 500, T * 0.36f, w), 500, C.Line);
+            }
+            if (unlocked > 0)
+            {
+                var (box, redo, note, nw) = LapPicker();
+                float ty = box.GetCenter().Y + T * 0.1f;
+                Box(box, C.Tile, 3 * U);
+                Text("<", box.Position.X + T * 0.25f, ty, T * 0.3f, 700, C.Line);
+                Text(">", box.End.X - T * 0.25f, ty, T * 0.3f, 700, C.Line);
+                Text($"Lap {startLap + 1}", box.GetCenter().X, ty - T * 0.01f, T * 0.26f, 600, C.Line);
+                Box(redo, C.Tile, 3 * U);
+                var rc = redo.GetCenter();                           // back-to-lap-1 arrow, muted when already there
+                var col = startLap > 0 ? C.Line : C.Muted;
+                float rr = T * 0.14f, ah = T * 0.08f;
+                DrawArc(rc, rr, -Mathf.Pi / 2, Mathf.Pi * 1.1f, 24, col, T * 0.05f, true);
+                var tip = rc + new Vector2(0, -rr);
+                DrawColoredPolygon(new[] { tip + new Vector2(-ah, 0), tip + new Vector2(ah * 0.5f, -ah), tip + new Vector2(ah * 0.5f, ah) }, col);
+                const string skip = "Skipping laps won't record a high-score.";
+                Text(skip, note.X, note.Y, Fit(skip, 500, T * 0.3f, nw), 500, C.Muted);
             }
         }
         else if (side == 0)                                          // in the corners around the cross
@@ -831,7 +891,7 @@ public partial class Game : Node2D
                 Text(board[i].Score.ToString(), CX + T * 0.6f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
                 if (board[i].Bpm > 0) Text($"at {board[i].Bpm}BPM{LapTag(board[i].Lap)}", CX + T * 0.8f, y, T * 0.3f, 500, col, HorizontalAlignment.Left);
             }
-            Text("Tap to retry", CX, y0 + T * 5.1f, T * 0.32f, 500, Colors.White);
+            Text("Tap to continue", CX, y0 + T * 5.1f, T * 0.32f, 500, Colors.White);
         }
     }
 }
