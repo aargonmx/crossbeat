@@ -28,7 +28,7 @@ public partial class Game : Node2D
     readonly List<Enemy> enemies = new();
     readonly List<Beat> queue = new();
     readonly List<Fx> fx = new();
-    int score, best, bestBpm, peakBpm, lives, combo, beat, lap, lapB;
+    int score, best, bestBpm, peakBpm, lives, combo, beat, lap, lapB, lastB;
     double bpm, nextBeat, lastT = double.NaN, lastSpb, lapT = -9, shake, overAt, countT, countSpb = 1;
     double now;
     double Wall => Time.GetTicksUsec() / 1e6;
@@ -36,10 +36,19 @@ public partial class Game : Node2D
     static readonly (string Key, string Label)[] Options =
         { ("sound", "Sound"), ("pulse", "Pulsing effects"), ("particles", "Particles"), ("haptics", "Haptic feedback"), ("dark", "Dark mode"), ("fancy", "Fancy graphics") };
     readonly Dictionary<string, bool> opt = new() { ["sound"] = true, ["pulse"] = true, ["particles"] = true, ["haptics"] = true, ["dark"] = false, ["fancy"] = false };
-    static readonly string[] Filters = { "Off", "Deuteranopia", "Protanopia", "Tritanopia", "High contrast" };
-    int filter;
+    // Settings with more than two values, shown as [< value >]; Note = small text under the label
+    static readonly (string Key, string Label, string Note, string[] Values)[] Choices =
+    {
+        ("filter", "Color filter", null, new[] { "Off", "Deuteranopia", "Protanopia", "Tritanopia", "High contrast" }),
+        ("placement", "Board", "landscape only", new[] { "Centered", "Left", "Right" }),
+    };
+    readonly Dictionary<string, int> choice = new() { ["filter"] = 0, ["placement"] = 0 };
+    static int MenuRows => Options.Length + Choices.Length;          // then CLOSE
 
-    float U, W, H, T, CX, CY, P;                                     // U = UI scale: 1 at the default 540×960 window, grows with the board
+    // U = UI scale: 1 at the default 540×960 window, grows with the board. BX, BY = board center.
+    // side: 0 = board centered, HUD in its corners; 1/2 = board in the left/right half (landscape), HUD in the other half at HX.
+    float U, W, H, T, CX, CY, P, BX, BY, HX;
+    int side;
     FontFile font;
     SystemFont emojiFont;
     readonly Dictionary<int, Font> weights = new();
@@ -68,7 +77,7 @@ public partial class Game : Node2D
     void Start()
     {
         enemies.Clear(); queue.Clear(); fx.Clear();
-        score = 0; lives = 3; combo = 0; bpm = 90; beat = 0; shake = 0; lap = 0; lapB = 0; lapT = -9; peakBpm = 0;
+        score = 0; lives = 4; combo = 0; bpm = 90; beat = 0; shake = 0; lap = 0; lapB = 0; lapT = -9; peakBpm = 0;
         lastT = double.NaN; lastSpb = 0;
         nextBeat = synth.Clock + 0.3;
         state = State.Play;
@@ -119,6 +128,11 @@ public partial class Game : Node2D
     }
     void SfxHit() => synth.Tone(now, 880 * Transpose, Synth.Wave.Triangle, 0.4, 0.12, 5000);
     void SfxHurt() => synth.Tone(now, 90 * Transpose, Synth.Wave.Square, 0.5, 0.35, 800);
+
+    const int PipCount = 8, MaxSteps = 9;
+    int Steps => Math.Min(MaxSteps, combo / PipCount);
+    int Mult => (Steps + 1) * (lap + 1);
+    int Pips => Steps == MaxSteps ? PipCount : combo % PipCount;
 
     // Hit window is centered on the beat: a swing up to Grace early or late still counts.
     double Grace => Math.Min(0.12, 0.35 * 60 / bpm);
@@ -198,7 +212,7 @@ public partial class Game : Node2D
         fx.Add(new Fx { Dir = dir, T = Wall, Hit = target != null });
         if (target == null) { combo = 0; return; }
         enemies.Remove(target);
-        combo++; score += 10 * Math.Min(combo, 10) * (lap + 1); SfxHit();
+        combo++; score += 10 * Mult; SfxHit();
         if (opt["haptics"]) Input.VibrateHandheld(25);
         if (opt["particles"]) fx.Add(new Fx { Dir = dir, T = Wall, Poof = true });
         if (score > best) { best = score; Save(); }
@@ -214,7 +228,7 @@ public partial class Game : Node2D
         if (!Live && state != State.Title) return;
         if (Live) synth.Pause();
         pausedFrom = state;
-        state = State.Paused; held.Clear(); fingers.Clear(); focus = Options.Length + 1;
+        state = State.Paused; held.Clear(); fingers.Clear(); focus = MenuRows;
     }
 
     // Resume with a 4-beat GET READY count-in on the paused song's beat grid, then play on the beat after.
@@ -245,7 +259,7 @@ public partial class Game : Node2D
     {
         var p = d ? Dark : Light;
         Color Pick(string light, string dark) => new(d ? dark : light);
-        return filter switch
+        return choice["filter"] switch
         {
             1 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("D55E00", "F0803C"), Warn = Pick("F0E442", "5C5418") },
             2 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("E69F00", "F5B041"), Warn = Pick("BFE3F7", "1F4A5E") },
@@ -266,9 +280,12 @@ public partial class Game : Node2D
     {
         var size = GetViewportRect().Size;
         W = size.X; H = size.Y;
-        T = Math.Min(W / 9.4f, H / 14.5f);                          // 9-tile board plus room for the HUD
+        side = W > H ? choice["placement"] : 0;
+        T = Math.Min((side == 0 ? W : W / 2) / 9.4f, H * 0.85f / 9);   // 9-tile board, 85% of the height at most
         U = T / 57.4f;                                               // phones misreport their density, the board size is reliable
         CX = W / 2; CY = H / 2;
+        BX = side switch { 1 => W / 4, 2 => W * 3 / 4, _ => CX }; BY = CY;
+        HX = side == 1 ? W * 3 / 4 : W / 4;
         P = Mathf.Round(T * 1.05f);
         if (opt["fancy"]) MakeBricks();
         if (state == State.Name) { nameInput.Position = NameBoxes.Position; nameInput.Size = NameBoxes.Size; }
@@ -282,7 +299,7 @@ public partial class Game : Node2D
             while (queue.Count > 0 && queue[0].T <= now)
             {
                 var q = queue[0]; queue.RemoveAt(0);
-                lastT = q.T; lastSpb = q.Spb; peakBpm = Math.Max(peakBpm, ShownBpm);
+                lastT = q.T; lastSpb = q.Spb; lastB = q.B; peakBpm = Math.Max(peakBpm, ShownBpm);
                 Step(q.B, q.T);
             }
             ResolveHits();
@@ -292,7 +309,7 @@ public partial class Game : Node2D
 
     readonly HashSet<int> fingers = new();
     readonly HashSet<Key> held = new();
-    bool multi, keyFocus, consumed, swiped;
+    bool multi, keyFocus, consumed, swiped, gearDown;
     int focus;
     Vector2 touchStart;
     static readonly Dictionary<Key, Dir> Keys = new()
@@ -309,7 +326,7 @@ public partial class Game : Node2D
             {
                 keyFocus = false;
                 if (state == State.Paused) { MenuTap(touch.Position); consumed = true; return; }
-                if ((Live || state == State.Title) && PauseRect.HasPoint(touch.Position)) { Pause(); consumed = true; return; }
+                gearDown = (Live || state == State.Title) && PauseRect.HasPoint(touch.Position);
                 fingers.Add(touch.Index);
                 if (fingers.Count > 1) multi = true;                 // a second finger voids the whole gesture
                 else { multi = false; swiped = false; touchStart = touch.Position; }
@@ -318,6 +335,11 @@ public partial class Game : Node2D
             fingers.Remove(touch.Index);
             if (consumed) { consumed = false; return; }              // this tap's press was a menu or gear tap
             if (state == State.Paused) return;
+            if (gearDown)
+            {
+                gearDown = false;
+                if (!swiped && !multi && PauseRect.HasPoint(touch.Position)) { Pause(); return; }
+            }
             if (state == State.Name) { if (SaveRect.HasPoint(touch.Position)) SaveName(); else nameInput.GrabFocus(); return; }
             if (state == State.Title || (state == State.Over && Wall - overAt > 0.8)) { Start(); return; }
             if (!multi) TrySwipe(touch.Position);                   // a flick too quick to report any drag
@@ -344,29 +366,36 @@ public partial class Game : Node2D
         if (what is (int)NotificationApplicationFocusOut or (int)NotificationApplicationPaused) { held.Clear(); if (Live) Pause(); }
     }
 
-    Rect2 PauseRect => new(10 * U, 10 * U, P, P);
+    // top-left of the screen, or the board's top outer corner when it sits in one half
+    Rect2 PauseRect => side switch
+    {
+        1 => new(BX - 4.5f * T, BY - 4.5f * T, P, P),
+        2 => new(BX + 4.5f * T - P, BY - 4.5f * T, P, P),
+        _ => new(10 * U, 10 * U, P, P),
+    };
 
     (Rect2 Win, Rect2[] Rows, Rect2 Resume) Menu()
     {
-        float w = Math.Min(300 * U, W * 0.86f), h = 506 * U, pad = 22 * U;
+        float w = Math.Min(300 * U, W * 0.86f), h = (198 + 44 * MenuRows) * U, pad = 22 * U;
         var win = new Rect2(CX - w / 2, CY - h / 2, w, h);
-        var rows = Enumerable.Range(0, Options.Length + 1)
+        var rows = Enumerable.Range(0, MenuRows)
             .Select(i => new Rect2(win.Position.X + pad, win.Position.Y + 68 * U + i * 44 * U, w - 2 * pad, 44 * U)).ToArray();
         return (win, rows, new Rect2(win.Position.X + pad, win.End.Y - 70 * U, w - 2 * pad, 50 * U));
     }
 
-    Rect2 FilterBox(Rect2 row) => new(row.End.X - 150 * U, row.GetCenter().Y - 15 * U, 150 * U, 30 * U);
+    Rect2 ChoiceBox(Rect2 row) => new(row.End.X - 150 * U, row.GetCenter().Y - 15 * U, 150 * U, 30 * U);
 
-    void CycleFilter(int step)
+    void Cycle(int c, int step)
     {
-        filter = (filter + step + Filters.Length) % Filters.Length;
+        var (k, _, _, values) = Choices[c];
+        choice[k] = (choice[k] + step + values.Length) % values.Length;
         Apply(); Save();
     }
 
     void Activate(int i)
     {
-        if (i == Options.Length) { CycleFilter(1); return; }
-        if (i == Options.Length + 1) { Resume(); return; }
+        if (i >= MenuRows) { Resume(); return; }
+        if (i >= Options.Length) { Cycle(i - Options.Length, 1); return; }
         var k = Options[i].Key;
         opt[k] = !opt[k];
         Apply(); Save();
@@ -377,29 +406,34 @@ public partial class Game : Node2D
         var (_, rows, resume) = Menu();
         if (resume.HasPoint(p)) Resume();
         for (int i = 0; i < Options.Length; i++) if (rows[i].HasPoint(p)) Activate(i);
-        var f = rows[Options.Length];
-        if (f.HasPoint(p)) CycleFilter(p.X < FilterBox(f).GetCenter().X && FilterBox(f).HasPoint(p) ? -1 : 1);   // left half of the box goes back
+        for (int c = 0; c < Choices.Length; c++)
+        {
+            var row = rows[Options.Length + c];
+            if (row.HasPoint(p)) Cycle(c, p.X < ChoiceBox(row).GetCenter().X && ChoiceBox(row).HasPoint(p) ? -1 : 1);   // left half of the box goes back
+        }
     }
 
     void MenuKey(Key k)
     {
-        int n = Options.Length + 2;
+        int n = MenuRows + 1;
         if (k is Key.Escape or Key.P) Resume();
         else if (k is Key.Up or Key.W) focus = (focus + n - 1) % n;
         else if (k is Key.Down or Key.S) focus = (focus + 1) % n;
         else if (k is Key.Enter or Key.KpEnter or Key.Space) Activate(focus);
-        else if (focus == Options.Length && k is Key.Left or Key.A or Key.Right or Key.D) CycleFilter(k is Key.Left or Key.A ? -1 : 1);
+        else if (focus >= Options.Length && focus < MenuRows && k is Key.Left or Key.A or Key.Right or Key.D) Cycle(focus - Options.Length, k is Key.Left or Key.A ? -1 : 1);
     }
 
     const string SavePath = "user://crossbeat.cfg";
+    const int SaveVersion = 2;
     void LoadSave()
     {
         var cfg = new ConfigFile();
         cfg.Load(SavePath);
+        foreach (var (k, _) in Options) opt[k] = cfg.GetValue("settings", k, opt[k]).AsBool();
+        foreach (var (k, _, _, values) in Choices) choice[k] = Math.Clamp(cfg.GetValue("settings", k, 0).AsInt32(), 0, values.Length - 1);
+        if (cfg.GetValue("save", "version", 1).AsInt32() < SaveVersion) { Save(); return; }
         best = cfg.GetValue("best", "score", 0).AsInt32();
         bestBpm = cfg.GetValue("best", "bpm", 0).AsInt32();
-        foreach (var (k, _) in Options) opt[k] = cfg.GetValue("settings", k, opt[k]).AsBool();
-        filter = Math.Clamp(cfg.GetValue("settings", "filter", 0).AsInt32(), 0, Filters.Length - 1);
         var names = cfg.GetValue("leaderboard", "names", Array.Empty<string>()).AsStringArray();
         var scores = cfg.GetValue("leaderboard", "scores", Array.Empty<int>()).AsInt32Array();
         var bpms = cfg.GetValue("leaderboard", "bpms", Array.Empty<int>()).AsInt32Array();
@@ -409,10 +443,11 @@ public partial class Game : Node2D
     void Save()
     {
         var cfg = new ConfigFile();
+        cfg.SetValue("save", "version", SaveVersion);
         cfg.SetValue("best", "score", best);
         cfg.SetValue("best", "bpm", bestBpm);
         foreach (var (k, _) in Options) cfg.SetValue("settings", k, opt[k]);
-        cfg.SetValue("settings", "filter", filter);
+        foreach (var (k, _, _, _) in Choices) cfg.SetValue("settings", k, choice[k]);
         cfg.SetValue("leaderboard", "names", board.Select(b => b.Name).ToArray());
         cfg.SetValue("leaderboard", "scores", board.Select(b => b.Score).ToArray());
         cfg.SetValue("leaderboard", "bpms", board.Select(b => b.Bpm).ToArray());
@@ -467,7 +502,7 @@ public partial class Game : Node2D
         DrawSetTransform(shakeOff);
     }
 
-    Vector2 Tile(Dir dir, float d) => new Vector2(CX, CY) + Dirs[(int)dir] * d * T;
+    Vector2 Tile(Dir dir, float d) => new Vector2(BX, BY) + Dirs[(int)dir] * d * T;
 
     Font Weight(int w)                                              // variable font
     {
@@ -484,6 +519,22 @@ public partial class Game : Node2D
     void Text(string s, float x, float y, float size, int weight, Color color, HorizontalAlignment align = HorizontalAlignment.Center) =>
         DrawString(Weight(weight), new Vector2(align switch { HorizontalAlignment.Left => x, HorizontalAlignment.Right => x - 4000, _ => x - 2000 }, y),
             s, align, align == HorizontalAlignment.Left ? -1 : 4000, (int)size, color);
+
+    float Fit(string s, int weight, float size, float width)
+    {
+        float w = Weight(weight).GetStringSize(s, HorizontalAlignment.Left, -1, (int)size).X;
+        return w > width ? size * width / w : size;
+    }
+
+    // multiplier pips, the first at `at` (top-left), the rest one `step` apart; same look as the GET READY dots
+    void PipRow(Vector2 at, Vector2 step, float s)
+    {
+        for (int i = 0; i < PipCount; i++)
+        {
+            var r = new Rect2(at + step * i, s, s);
+            if (i < Pips) DrawRect(r, C.Hero); else DrawRect(r.Grow(-U), C.Hero, false, 2 * U);
+        }
+    }
 
     void Box(Rect2 r, Color fill, float border)                     // CSS-style border, drawn inside the rect
     {
@@ -548,7 +599,7 @@ public partial class Game : Node2D
             else DrawRect(r, hl ? C.Warn : C.Tile);
             DrawRect(r, C.Line, false, (3 + pulse) * U);
         }
-        Cell(new Vector2(CX, CY), false);
+        Cell(new Vector2(BX, BY), false);
         foreach (Dir dir in Enum.GetValues<Dir>())
             for (int d = 1; d <= Arm; d++) Cell(Tile(dir, d), d == 1 && enemies.Any(e => e.Dir == dir && e.D == 1));
 
@@ -578,32 +629,65 @@ public partial class Game : Node2D
                 {
                     var v = Dirs[(int)f.Dir];
                     float ang = v.Angle();
-                    DrawArc(new Vector2(CX, CY) + v * T * 0.55f, T * 0.45f, ang - 1, ang + 1, 16, (f.Hit ? C.Enemy : C.Muted) with { A = a }, 6 * U, true);
+                    DrawArc(new Vector2(BX, BY) + v * T * 0.55f, T * 0.45f, ang - 1, ang + 1, 16, (f.Hit ? C.Enemy : C.Muted) with { A = a }, 6 * U, true);
                 }
             }
         }
         var last = fx.LastOrDefault(f => !f.Poof);
-        var heroAt = new Vector2(CX, CY + pulse * 3 * U);
+        var heroAt = new Vector2(BX, BY + pulse * 3 * U);
         float heroSize = T * (0.9f + pulse * 0.08f);
         if (fancy)                                                   // pose follows the swing; right = mirrored left
             Sprite(last == null ? "hero-iddle" : last.Dir == Dir.Right ? "hero-left" : "hero-" + last.Dir.ToString().ToLower(), heroAt, heroSize, last?.Dir == Dir.Right);
         else Stick(heroAt, heroSize, C.Hero, last != null ? Dirs[(int)last.Dir].X * T * 0.12f : 0);
         DrawSetTransform(Vector2.Zero);
 
-        float top = CY - 4.5f * T, bottom = CY + 4.5f * T;
+        float top = BY - 4.5f * T, bottom = BY + 4.5f * T;
+        // one red heart pulses per beat, walking through the hearts still left
+        int beatNo = state == State.Ready ? CountDots - 1 : lastB;
+        int pulsing = lives > 0 && beatNo >= 0 ? beatNo % lives : -1;
+        void Hearts(float x, float y, float s, float gap)
+        {
+            for (int i = 0; i < 4; i++)
+                Heart(new Vector2(x + (i - 1.5f) * gap, y), s * (i == pulsing ? 1 + pulse * 0.25f : 1), i < lives);
+        }
+        string sc = score.ToString(), mult = $"×{Mult}";
         if (OnTitle)
         {
-            Text("CROSSBEAT", CX, top - T * 1.25f, T * 0.85f, 700, C.Line);
-            Text("Swipe to hit enemies next to you", CX, top - T * 0.5f, T * 0.36f, 500, C.Line);
-            Text("Tap to start" + (best > 0 ? $"  ·  Best {best}" : ""), CX, bottom + T * 1.2f, T * 0.36f, 500, C.Line);
+            string best1 = "Tap to start" + (best > 0 ? $"  ·  Best {best}" : "");
+            if (top - T * 1.9f >= 0)                                 // room above and below the board
+            {
+                Text("CROSSBEAT", CX, top - T * 1.25f, T * 0.85f, 700, C.Line);
+                Text("Swipe to hit enemies next to you", CX, top - T * 0.5f, T * 0.36f, 500, C.Line);
+                Text(best1, CX, bottom + T * 1.2f, T * 0.36f, 500, C.Line);
+            }
+            else                                                     // landscape: beside the board
+            {
+                float x = side == 0 ? (BX - 4.5f * T) / 2 : HX, w = (side == 0 ? BX - 4.5f * T : W / 2) * 0.85f;
+                Text("CROSSBEAT", x, CY - T * 0.7f, Fit("CROSSBEAT", 700, T * 0.85f, w), 700, C.Line);
+                Text("Swipe to hit enemies next to you", x, CY, Fit("Swipe to hit enemies next to you", 500, T * 0.36f, w), 500, C.Line);
+                Text(best1, x, CY + T * 1.2f, Fit(best1, 500, T * 0.36f, w), 500, C.Line);
+            }
         }
-        else
+        else if (side == 0)                                          // in the corners around the cross
         {
-            Text(score.ToString(), CX, top - T * 1.2f, T * 0.85f, 700, C.Line);
-            if (combo > 1) Text($"{combo}x combo", CX, top - T * 0.5f, T * 0.4f, 600, C.Line);
-            float hy = bottom + T * 0.35f + P / 2;
-            for (int i = 0; i < 3; i++) Heart(new Vector2(CX + (i - 1) * P * 1.3f, hy), P, i < lives);
-            Text($"{ShownBpm} BPM" + (lap > 0 ? $"  ·  Lap {lap + 1} ×{lap + 1}" : ""), CX, hy + P / 2 + T * 0.6f, T * 0.38f, 600, C.Line);
+            float lx = BX - 2.5f * T, rx = BX + 2.5f * T, up = BY - 0.5f * T, dn = BY + 0.5f * T, ps = T * 0.24f;
+            Text($"{ShownBpm} BPM", lx, dn + T * 0.6f, T * 0.38f, 600, C.Line);
+            if (combo > 0) Text(combo.ToString(), rx, up - T * 0.25f, T * 0.6f, 700, C.Line);
+            PipRow(new Vector2(BX + 0.62f * T, up - T * 0.35f - ps), new Vector2(0, -T * 0.38f), ps);   // up along the upper arm
+            float gx = BX + T;                                       // left edge beside the pips: bigger numbers grow to the right
+            Text(mult, gx, BY - 2.15f * T, T * 0.55f, 700, C.Hero, HorizontalAlignment.Left);
+            Text(sc, gx, BY - 1.5f * T, T * 0.45f, 700, C.Line, HorizontalAlignment.Left);
+            Hearts(rx, dn + T * 0.65f, T * 0.75f, T * 0.95f);
+        }
+        else                                                         // stacked in the free half
+        {
+            float w = W / 2 * 0.8f, ps = T * 0.3f, rowW = PipCount * ps + (PipCount - 1) * T * 0.16f;
+            Text(sc, HX, BY - T * 1.6f, Fit(sc, 700, T * 1.3f, w), 700, C.Line);
+            if (combo > 0) Text(combo.ToString(), HX, BY - T * 0.85f, T * 0.5f, 700, C.Line);
+            PipRow(new Vector2(HX - rowW / 2 - T * 0.5f, BY - T * 0.5f), new Vector2(ps + T * 0.16f, 0), ps);
+            Text(mult, HX + rowW / 2 - T * 0.3f, BY - T * 0.18f, T * 0.6f, 700, C.Hero, HorizontalAlignment.Left);
+            Hearts(HX, BY + T * 0.9f, T * 0.9f, T * 1.15f);
+            Text($"{ShownBpm} BPM", HX, BY + T * 2.1f, T * 0.38f, 600, C.Line);
         }
 
         if (Live || state == State.Title)                            // settings gear, drawn like a board tile
@@ -622,13 +706,12 @@ public partial class Game : Node2D
         if (since >= 0 && since < 2 && state == State.Play)
         {
             var col = C.Hero with { A = (float)Math.Min(1, 2 - since) };
-            Text($"LAP {lap + 1}", CX - T * 2.5f, CY - T * 2.4f, T * 0.6f, 700, col);
-            Text($"Score ×{lap + 1}", CX - T * 2.5f, CY - T * 1.9f, T * 0.3f, 600, col);
+            Text($"LAP {lap + 1}", BX - T * 2.5f, BY - T * 2.4f, T * 0.6f, 700, col);
         }
         if (state == State.Ready)                                    // GET READY with 4 square count dots
         {
-            float s = T * 0.24f, sp = T * 0.14f, x0 = CX - T * 2.5f - (4 * s + 3 * sp) / 2, y = CY - T * 2.15f;
-            Text("GET READY", CX - T * 2.5f, CY - T * 2.4f, T * 0.4f, 700, C.Hero);
+            float s = T * 0.24f, sp = T * 0.14f, x0 = BX - T * 2.5f - (4 * s + 3 * sp) / 2, y = BY - T * 2.15f;
+            Text("GET READY", BX - T * 2.5f, BY - T * 2.4f, T * 0.4f, 700, C.Hero);
             for (int i = 0; i < 4; i++)
             {
                 var r = new Rect2(x0 + i * (s + sp), y, s, s);
@@ -651,19 +734,25 @@ public partial class Game : Node2D
                     DrawPolyline(new[] { c + new Vector2(-7, 0) * U, c + new Vector2(-2.5f, 4.5f) * U, c + new Vector2(7, -5) * U }, C.Hero, 4 * U);
                 if (keyFocus && focus == i) DrawRect(box.Grow(3.5f * U), C.Warn, false, 3 * U);
             }
-            var frow = rows[Options.Length];
-            var fbox = FilterBox(frow);
-            Text("Color filter", frow.Position.X, frow.GetCenter().Y + 6 * U, 17 * U, 500, C.Line, HorizontalAlignment.Left);
-            Box(fbox, C.Tile, 3 * U);
-            Text("<", fbox.Position.X + 13 * U, fbox.GetCenter().Y + 6 * U, 17 * U, 700, C.Line);
-            Text(">", fbox.End.X - 13 * U, fbox.GetCenter().Y + 6 * U, 17 * U, 700, C.Line);
-            Text(Filters[filter], fbox.GetCenter().X, fbox.GetCenter().Y + 5 * U, 14 * U, 600, C.Line);
-            if (keyFocus && focus == Options.Length) DrawRect(fbox.Grow(3.5f * U), C.Warn, false, 3 * U);
+            for (int c = 0; c < Choices.Length; c++)
+            {
+                var (k, label, note, values) = Choices[c];
+                var row = rows[Options.Length + c];
+                var box = ChoiceBox(row);
+                float ly = row.GetCenter().Y + (note == null ? 6 : 1) * U;
+                Text(label, row.Position.X, ly, 17 * U, 500, C.Line, HorizontalAlignment.Left);
+                if (note != null) Text(note, row.Position.X, ly + 14 * U, 11 * U, 500, C.Muted, HorizontalAlignment.Left);
+                Box(box, C.Tile, 3 * U);
+                Text("<", box.Position.X + 13 * U, box.GetCenter().Y + 6 * U, 17 * U, 700, C.Line);
+                Text(">", box.End.X - 13 * U, box.GetCenter().Y + 6 * U, 17 * U, 700, C.Line);
+                Text(values[choice[k]], box.GetCenter().X, box.GetCenter().Y + 5 * U, 14 * U, 600, C.Line);
+                if (keyFocus && focus == Options.Length + c) DrawRect(box.Grow(3.5f * U), C.Warn, false, 3 * U);
+            }
             Text($"Crossbeat by aargon v{ProjectSettings.GetSetting("application/config/version")}", CX, rows[^1].End.Y + 27 * U, 13 * U, 500, C.Muted);
             Text("Made with Godot and <3", CX, rows[^1].End.Y + 45 * U, 13 * U, 500, C.Muted);
             Box(resume, C.Hero, 3 * U);
             Text("CLOSE", CX, resume.GetCenter().Y + 6.5f * U, 18 * U, 700, C.Tile);
-            if (keyFocus && focus == Options.Length + 1) DrawRect(resume.Grow(3.5f * U), C.Warn, false, 3 * U);
+            if (keyFocus && focus == MenuRows) DrawRect(resume.Grow(3.5f * U), C.Warn, false, 3 * U);
         }
         var hi = Pal(false).Warn;                                    // the attack-tile color (its bright light-mode shade) on the dark overlays
         if (state == State.Name)
