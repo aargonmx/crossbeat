@@ -62,14 +62,21 @@ public sealed class Synth
 
     public void Kick(double t) => Add(new Voice(Kind.Kick, t, 0.2, 0.9));
     public void Hiss(double t, double highpass, double peak, double dur) => Add(new Voice(Kind.Noise, t, dur, peak) { Filter = Biquad.HighPass(highpass) });
-    public void Tone(double t, double freq, Wave wave, double peak, double dur, double lowpass) =>
+    public object Tone(double t, double freq, Wave wave, double peak, double dur, double lowpass) =>
         Add(new Voice(Kind.Tone, t, dur, peak) { Freq = freq, Wave = wave, Filter = Biquad.LowPass(lowpass) });
 
-    void Add(Voice v)
+    // stops a booked sound; whatever of it is already in the output buffer still plays
+    public void Cancel(object v)
+    {
+        if (v is Voice voice) voices.Remove(voice);
+    }
+
+    Voice Add(Voice v)
     {
         v.Start = Math.Max((long)Math.Round(v.StartTime * Rate), written);   // a time already rendered plays right away
         v.Length = (long)(v.Dur * Rate);
         voices.Add(v);
+        return v;
     }
 
     float Noise() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed / (float)uint.MaxValue * 2 - 1; }

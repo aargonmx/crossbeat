@@ -7,18 +7,18 @@ using System.Linq;
 public partial class Game : Node2D
 {
     // Warn = attack-tile highlight, Muted = whiffs and lost hearts
-    sealed record Palette(Color Bg, Color Tile, Color Line, Color Hero, Color Enemy, Color Warn, Color Muted, Color Slow);
-    static readonly Palette Light = new(new("F2EDE4"), new("FFFDF8"), new("1D1B19"), new("2F4BE0"), new("E0402A"), new("FFD866"), new("8A847B"), new("8E44D9"));
-    static readonly Palette Dark = new(new("15161A"), new("23252B"), new("E9E4DA"), new("6C86FF"), new("FF5A47"), new("6B5718"), new("7D7A74"), new("B98CFF"));
+    sealed record Palette(Color Bg, Color Tile, Color Line, Color Hero, Color Enemy, Color Warn, Color Muted, Color Slow, Color Str);
+    static readonly Palette Light = new(new("F2EDE4"), new("FFFDF8"), new("1D1B19"), new("2F4BE0"), new("E0402A"), new("FFD866"), new("8A847B"), new("8E44D9"), new("2E9E5B"));
+    static readonly Palette Dark = new(new("15161A"), new("23252B"), new("E9E4DA"), new("6C86FF"), new("FF5A47"), new("6B5718"), new("7D7A74"), new("B98CFF"), new("5FD38D"));
     Palette C = Light;
 
     const int MaxBpm = 300;                                          // past this, a new lap starts
     const int Arm = 4;
     static readonly Vector2[] Dirs = { Vector2.Up, Vector2.Down, Vector2.Left, Vector2.Right };
     enum Dir { Up, Down, Left, Right }
-    enum State { Title, Play, Paused, Ready, Name, Over }            // Ready = GET READY count-in after a pause, Name = high score entry
+    enum State { Title, Play, Paused, Ready, Name, Over, Scores }    // Ready = GET READY count-in after a pause, Name = high score entry, Scores = table from the title
 
-    sealed class Enemy { public Dir Dir; public int D, From, Next, Due; public bool Slow; public double T; }
+    sealed class Enemy { public Dir Dir; public int D, From, Next, Due, Span; public bool Slow; public double T; public Enemy Front, Back; public object Ouch; }
     sealed record Beat(double T, int B, double Spb);
     sealed class Fx { public Dir Dir; public double T; public bool Hit, Poof; }
 
@@ -72,16 +72,37 @@ public partial class Game : Node2D
             if (ResourceLoader.Exists($"res://art/{k}.png")) art[k] = GD.Load<Texture2D>($"res://art/{k}.png");
         LoadSave();
         Apply();
+        ToTitle();
     }
 
     void Start()
     {
-        enemies.Clear(); queue.Clear(); fx.Clear();
+        foreach (var e in enemies) synth.Cancel(e.Ouch);
+        enemies.Clear(); queue.Clear(); fx.Clear(); ClearHold();
         score = 0; lives = 4; combo = 0; beat = 0; shake = 0; lapB = 0; lapT = -9;
         lap = startLap; skipped = lap > 0; bpm = LapBpm(lap);
         lastT = double.NaN; lastSpb = 0;
         nextBeat = synth.Clock + 0.3;
         state = State.Play;
+    }
+
+    // The menu board: the selected lap's enemies at 90 BPM over kick and bass, with nothing to lose.
+    void ToTitle()
+    {
+        foreach (var e in enemies) synth.Cancel(e.Ouch);
+        enemies.Clear(); fx.Clear(); typed.Clear(); ClearHold();
+        lap = startLap; bpm = 90; beat = 0; lapB = 0; lapT = -9; lastT = double.NaN; lastSpb = 0;
+        state = State.Title;
+        Resync();
+    }
+
+    void Resync()                                                    // back from an overlay: the menu board picks its beat up from now
+    {
+        queue.Clear();
+        nextBeat = synth.Clock + 0.2;
+        foreach (var e in enemies) { synth.Cancel(e.Ouch); e.Ouch = null; }   // skipped beats: these hurt without a booked sound
+        foreach (var v in holdVoices) synth.Cancel(v);
+        holdVoices.Clear();
     }
 
     bool skipped;                                                    // started past lap 1: no high scores
@@ -90,13 +111,14 @@ public partial class Game : Node2D
     // Synth callback: book every beat that starts before `until`.
     void Book(double until)
     {
-        if (!Live) return;
+        if (!Live && state != State.Title) return;
         while (nextBeat < until)
         {
             double spb = 60 / bpm;
-            Music(nextBeat, beat, spb);
+            BookBeat(nextBeat, beat, spb);
             queue.Add(new Beat(nextBeat, beat, spb));
             nextBeat += spb; beat++;
+            if (state == State.Title) continue;
             if (beat % 16 == 0) bpm += 6;
             if (bpm > MaxBpm)
             {
@@ -113,7 +135,7 @@ public partial class Game : Node2D
     // One new layer joins at every speed-up (every 16 beats); after a lap the song rebuilds from the lead layer.
     void Music(double t, int b, double spb)
     {
-        int L = ((b - lapB) >> 4) + (lap > 0 ? 2 : 0);
+        int L = state == State.Title ? 0 : ((b - lapB) >> 4) + (lap > 0 ? 2 : 0);
         double k = Transpose;
         synth.Kick(t);
         synth.Tone(t, Bass[b % 8] * k, Synth.Wave.Saw, 0.3, spb * 0.9, 600);
@@ -131,7 +153,17 @@ public partial class Game : Node2D
         if (L >= 7 && b % 16 == 0) synth.Hiss(t, 3000, 0.5, 1.2);                                                 // crash every 4 bars
     }
     void SfxHit() => synth.Tone(now, 880 * Transpose, Synth.Wave.Triangle, 0.4, 0.12, 5000);
-    void SfxHurt() => synth.Tone(now, 90 * Transpose, Synth.Wave.Square, 0.5, 0.35, 800);
+    object SfxHurt(double t) => synth.Tone(t, 90 * Transpose, Synth.Wave.Square, 0.5, 0.35, 800);
+
+    // Sounds due on a known beat are booked with it, ahead of the audio buffer, and cancelled if they don't happen:
+    // the hurt of an enemy arriving on this beat (at the end of its late window) and the notes of a held string.
+    void BookBeat(double t, int b, double spb)
+    {
+        Music(t, b, spb);
+        foreach (var e in enemies.Where(e => e.D >= 1 && e.Next + (e.D - 1) * (e.Slow ? 2 : 1) == b))
+            e.Ouch = SfxHurt(t + Math.Min(0.12, 0.35 * spb));
+        HoldNote(b, t);
+    }
 
     const int PipCount = 8, MaxSteps = 9;
     int Steps => Math.Min(MaxSteps, combo / PipCount);
@@ -149,17 +181,26 @@ public partial class Game : Node2D
     void Step(int b, double t)
     {
         foreach (var e in enemies.Where(e => e.Next <= b)) { e.From = e.D; e.D--; e.T = t; e.Next = b + (e.Slow ? 2 : 1); }
+        if (hold != null && b > holdDue) { if (HoldDown || holdSafe) HoldBeat(hold.D <= 1); else Drop(); }
         if (b < 2) return;
         // fewer empty beats past 200 BPM
         double p = Math.Min(0.8, 0.35 + b * 0.004) + 0.15 * Math.Clamp((ShownBpm - 200) / 100.0, 0, 1);
         if (GD.Randf() >= p) return;
-        // from lap 2 some enemies step every other beat; nothing spawns behind one, and only one enemy at a time
-        // stands on an attack tile (Due = its first beat there, a slow one stays two)
-        bool slow = LapAt(t) > 0 && GD.Randf() < 0.2f;
-        int every = slow ? 2 : 1, due = b + every * (Arm - 1);
-        var free = Enum.GetValues<Dir>().Where(d => !enemies.Any(e => e.Slow && e.Dir == d)).ToArray();
-        if (free.Length == 0 || enemies.Any(e => due <= e.Due + (e.Slow ? 1 : 0) && e.Due <= due + every - 1)) return;
-        enemies.Add(new Enemy { Dir = free[GD.RandRange(0, free.Length - 1)], D = Arm, From = Arm + 1, T = t, Next = b + every, Due = due, Slow = slow });
+        // From lap 2 some enemies step every other beat, from lap 3 some come in pairs on a string held for 2 or 4 beats.
+        // Nothing spawns where it would catch up with a slow one, and only one enemy at a time stands on an attack tile:
+        // each books its first beat there (Due) and Span beats after it (a slow one's second beat, a string's hold).
+        int l = LapAt(t);
+        float roll = GD.Randf();
+        bool slow = l >= 1 && roll < 0.2f;
+        int len = !slow && l >= 2 && roll < 0.325f ? (GD.Randf() < 0.5f ? 2 : 4) : 0;
+        int every = slow ? 2 : 1, due = b + every * (Arm - 1), span = slow ? 1 : len;
+        var free = Enum.GetValues<Dir>().Where(d => !enemies.Any(e => e.Dir == d && (e.Slow || slow && e.D > Arm))).ToArray();
+        if (free.Length == 0 || enemies.Any(e => due <= e.Due + e.Span && e.Due <= due + span)) return;
+        var dir = free[GD.RandRange(0, free.Length - 1)];
+        var front = new Enemy { Dir = dir, D = Arm, From = Arm + 1, T = t, Next = b + every, Due = due, Span = span, Slow = slow };
+        enemies.Add(front);
+        if (len > 0)                                                 // the back dude waits off the board, len tiles behind
+            enemies.Add(front.Back = new Enemy { Dir = dir, D = Arm + len, From = Arm + len + 1, T = t, Next = b + 1, Due = due + len, Front = front });
     }
 
     // An enemy that reaches the player only hurts once the late window has passed.
@@ -167,15 +208,83 @@ public partial class Game : Node2D
     {
         var reached = enemies.Where(e => e.D <= 0 && now >= e.T + Grace).ToList();
         if (reached.Count == 0) return;
-        lives -= reached.Count; combo = 0; shake = 12 * U; SfxHurt();
+        foreach (var e in reached) if (e.Back != null) e.Back.Front = null;   // a missed front dude drops the string
         enemies.RemoveAll(reached.Contains);
-        if (lives <= 0)
-        {
-            overAt = Wall; newRank = -1;
-            endBpm = ShownBpm; endLap = LapAt(now);
-            if (!skipped && (endLap, endBpm).CompareTo((bestLap, bestBpm)) > 0) { (bestLap, bestBpm) = (endLap, endBpm); Save(); }
-            if (MakesBoard) AskName(); else state = State.Over;
-        }
+        Hurt(reached.Count, !reached.Any(e => e.Ouch != null));
+    }
+
+    void Hurt(int n, bool sfx)
+    {
+        combo = 0; shake = 12 * U;
+        if (sfx) SfxHurt(now);
+        if (state == State.Title) return;                            // the menu board can't be lost
+        lives -= n;
+        if (lives > 0) return;
+        ClearHold();
+        overAt = Wall; newRank = -1;
+        endBpm = ShownBpm; endLap = LapAt(now);
+        if (!skipped && (endLap, endBpm).CompareTo((bestLap, bestBpm)) > 0) { (bestLap, bestBpm) = (endLap, endBpm); Save(); }
+        if (MakesBoard) AskName(); else state = State.Over;
+    }
+
+    // Hitting a string's front dude starts a hold: each beat held counts as a hit, and the back dude's arrival ends it.
+    Enemy hold;
+    Dir holdDir;
+    int holdDue, holdEnd;
+    bool holdSafe;                                                   // let go just before the end: counts as held
+    readonly List<object> holdVoices = new();
+    bool HoldDown => fingers.Count > 0 || held.Any(k => Keys[k] == holdDir);
+
+    void StartHold(Enemy back, Dir dir, int due)
+    {
+        hold = back; holdDir = dir; holdDue = due; holdSafe = false;
+        holdEnd = back.Next + back.D - 2;                            // the beat it steps onto the attack tile
+        foreach (var q in queue) HoldNote(q.B, q.T);                 // beats booked before the hit
+    }
+
+    void HoldNote(int b, double t)
+    {
+        if (hold == null || b <= holdDue || b > holdEnd) return;
+        double k = Transpose;
+        if (b < holdEnd) { holdVoices.Add(synth.Tone(t, 440 * Math.Pow(2, (b - holdDue) * 2 / 12.0) * k, Synth.Wave.Square, 0.12, 0.08, 3000)); return; }
+        holdVoices.Add(synth.Tone(t, 880 * k, Synth.Wave.Triangle, 0.4, 0.12, 5000));
+        holdVoices.Add(synth.Tone(t, 1760 * k, Synth.Wave.Triangle, 0.25, 0.2, 8000));
+    }
+
+    void HoldBeat(bool last)
+    {
+        if (state == State.Play) { combo++; score += 10 * Mult; if (!skipped && score > best) { best = score; Save(); } }
+        if (!last) return;
+        Discard(hold);
+        hold = null; holdVoices.Clear();
+        if (opt["particles"]) fx.Add(new Fx { Dir = holdDir, T = Wall, Poof = true });
+    }
+
+    void ClearHold()
+    {
+        foreach (var v in holdVoices) synth.Cancel(v);
+        holdVoices.Clear();
+        hold = null;
+    }
+
+    void Drop()                                                      // let go early: the string is lost, the back dude walks on alone
+    {
+        hold.Front = null;
+        ClearHold();
+        Hurt(1, true);
+    }
+
+    void LetGo()
+    {
+        if (hold == null || HoldDown || state is not (State.Play or State.Title)) return;   // paused: checked again on the next beat
+        if (hold.D == 2 && NextStepT - now <= Grace) holdSafe = true;
+        else Drop();
+    }
+
+    void Discard(Enemy e)                                            // gone without hurting: its booked hurt never plays
+    {
+        synth.Cancel(e.Ouch);
+        enemies.Remove(e);
     }
 
     // Arcade-style high score table: top 5 on this device, under names of up to 4 letters or digits.
@@ -211,30 +320,45 @@ public partial class Game : Node2D
     void TrySwipe(Vector2 p)
     {
         var d = p - touchStart;
-        if (swiped || state != State.Play || d.Length() < Math.Max(20 * U, T * 0.4f)) return;
+        if (swiped || state is not (State.Play or State.Title) || d.Length() < Math.Max(20 * U, T * 0.4f)) return;
         swiped = true;
         Swing(Math.Abs(d.X) > Math.Abs(d.Y) ? (d.X > 0 ? Dir.Right : Dir.Left) : (d.Y > 0 ? Dir.Down : Dir.Up));
     }
 
     void Swing(Dir dir)
     {
-        if (state != State.Play) return;
+        if (state is not (State.Play or State.Title)) return;
+        if (state == State.Title) Konami(dir);
         // reach: tile 1, plus tile 2 if the beat that brings it in is within the early window
         bool early = NextStepT - now <= Grace;
         var target = enemies.Where(e => e.Dir == dir && (e.D <= 1 || early && e.D == 2 && e.Next <= NextStepB)).OrderBy(e => e.D).FirstOrDefault();
         fx.Add(new Fx { Dir = dir, T = Wall, Hit = target != null });
         if (target == null) { combo = 0; return; }
-        enemies.Remove(target);
-        combo++; score += 10 * Mult; SfxHit();
+        Discard(target);
+        if (target.Back != null) StartHold(target.Back, dir, target.Due);
+        SfxHit();
         if (opt["haptics"]) Input.VibrateHandheld(25);
         if (opt["particles"]) fx.Add(new Fx { Dir = dir, T = Wall, Poof = true });
+        if (state != State.Play) return;                             // the menu board keeps no score
+        combo++; score += 10 * Mult;
         if (!skipped && score > best) { best = score; Save(); }
+    }
+
+    static readonly Dir[] Code = { Dir.Up, Dir.Up, Dir.Down, Dir.Down, Dir.Left, Dir.Right, Dir.Left, Dir.Right };
+    readonly List<Dir> typed = new();
+    void Konami(Dir d)                                               // swiped on the menu board: unlocks laps up to 7
+    {
+        typed.Add(d);
+        if (typed.Count > Code.Length) typed.RemoveAt(0);
+        if (unlocked >= 6 || !typed.SequenceEqual(Code)) return;
+        unlocked = 6; SetLap(6);
+        for (int i = 0; i < 4; i++) synth.Tone(now + i * 0.09, 523 * Math.Pow(2, i * 4 / 12.0), Synth.Wave.Square, 0.12, 0.12, 4000);
     }
 
     // The settings menu opens from the gear during play (pausing it) or on the title screen.
     State pausedFrom;
     bool Settings => state == State.Paused;
-    bool OnTitle => state == State.Title || Settings && pausedFrom == State.Title;
+    bool OnTitle => state is State.Title or State.Scores || Settings && pausedFrom == State.Title;
 
     void Pause()
     {
@@ -248,7 +372,7 @@ public partial class Game : Node2D
     void Resume()
     {
         if (state != State.Paused) return;
-        if (pausedFrom == State.Title) { state = State.Title; return; }
+        if (pausedFrom == State.Title) { state = State.Title; Resync(); return; }
         synth.Resume();
         now = synth.Clock;
         double g0 = NextStepT, spb = queue.Count > 0 ? queue[0].Spb : 60 / bpm;
@@ -258,10 +382,10 @@ public partial class Game : Node2D
         for (int i = 0; i < queue.Count; i++)
         {
             var q = queue[i] = queue[i] with { T = queue[i].T + shift };
-            Music(q.T, q.B, q.Spb);
+            BookBeat(q.T, q.B, q.Spb);
         }
         nextBeat += shift; lapT += shift;
-        foreach (var e in enemies) if (e.D <= 0) e.T += shift;       // an enemy in its late window keeps that window
+        foreach (var e in enemies.Where(e => e.D <= 0)) { e.T += shift; e.Ouch = SfxHurt(e.T + Grace); }   // an enemy in its late window keeps that window
         for (int i = 0; i < 4; i++) synth.Tone(countT + i * spb, i == 3 ? 1320 : 880, Synth.Wave.Square, 0.1, 0.06, 4000);
         state = State.Ready;
     }
@@ -274,11 +398,11 @@ public partial class Game : Node2D
         Color Pick(string light, string dark) => new(d ? dark : light);
         return choice["filter"] switch
         {
-            1 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("D55E00", "F0803C"), Warn = Pick("F0E442", "5C5418"), Slow = Pick("CC79A7", "E3A3C7") },
-            2 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("E69F00", "F5B041"), Warn = Pick("BFE3F7", "1F4A5E"), Slow = Pick("CC79A7", "E3A3C7") },
-            3 => p with { Hero = Pick("00796B", "2EC4B6"), Enemy = Pick("D7191C", "FF4D4D"), Warn = Pick("B8E6E6", "1E4D4D"), Slow = Pick("5C3A1E", "C49A6C") },
-            4 => d ? new(new("000000"), new("000000"), new("FFFFFF"), new("FFFFFF"), new("FFFFFF"), new("5E5E5E"), new("A6A6A6"), new("FFFFFF"))
-                   : new(new("FFFFFF"), new("FFFFFF"), new("000000"), new("000000"), new("000000"), new("9E9E9E"), new("595959"), new("000000")),
+            1 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("D55E00", "F0803C"), Warn = Pick("F0E442", "5C5418"), Slow = Pick("CC79A7", "E3A3C7"), Str = Pick("009E73", "3CC9A0") },
+            2 => p with { Hero = Pick("0072B2", "56B4E9"), Enemy = Pick("E69F00", "F5B041"), Warn = Pick("BFE3F7", "1F4A5E"), Slow = Pick("CC79A7", "E3A3C7"), Str = Pick("009E73", "3CC9A0") },
+            3 => p with { Hero = Pick("00796B", "2EC4B6"), Enemy = Pick("D7191C", "FF4D4D"), Warn = Pick("B8E6E6", "1E4D4D"), Slow = Pick("5C3A1E", "C49A6C"), Str = Pick("3A3A3A", "CFCFCF") },
+            4 => d ? new(new("000000"), new("000000"), new("FFFFFF"), new("FFFFFF"), new("FFFFFF"), new("5E5E5E"), new("A6A6A6"), new("FFFFFF"), new("FFFFFF"))
+                   : new(new("FFFFFF"), new("FFFFFF"), new("000000"), new("000000"), new("000000"), new("9E9E9E"), new("595959"), new("000000"), new("000000")),
             _ => p,
         };
     }
@@ -326,7 +450,7 @@ public partial class Game : Node2D
 
         if (state != State.Paused) synth.Fill(Book);
         now = synth.Clock;
-        if (Live)
+        if (Live || state == State.Title)
         {
             // during GET READY the queue sits 4 beats ahead, so nothing steps; swings open with the early window
             if (state == State.Ready && now >= countT + 4 * countSpb - Grace) state = State.Play;
@@ -337,7 +461,7 @@ public partial class Game : Node2D
                 Step(q.B, q.T);
             }
             ResolveHits();
-            if (LapAt(now) > unlocked) { unlocked = startLap = LapAt(now); Save(); }
+            if (Live && LapAt(now) > unlocked) { unlocked = startLap = LapAt(now); Save(); }
         }
         QueueRedraw();
     }
@@ -368,34 +492,38 @@ public partial class Game : Node2D
                 return;
             }
             fingers.Remove(touch.Index);
+            if (fingers.Count == 0) LetGo();
             if (consumed) { consumed = false; return; }              // this tap's press was a menu or gear tap
             if (state == State.Paused) return;
+            if (state == State.Scores) { CloseScores(); return; }
             if (gearDown)
             {
                 gearDown = false;
                 if (!swiped && !multi && PauseRect.HasPoint(touch.Position)) { Pause(); return; }
             }
             if (state == State.Name) { if (SaveRect.HasPoint(touch.Position)) SaveName(); else nameInput.GrabFocus(); return; }
-            if (state == State.Title) { if (!PickLap(touch.Position)) Start(); return; }
-            if (state == State.Over && Wall - overAt > 0.8) { state = State.Title; return; }
+            if (state == State.Over) { if (Wall - overAt > 0.8) ToTitle(); return; }
             if (!multi) TrySwipe(touch.Position);                   // a flick too quick to report any drag
+            if (state == State.Title && !swiped && !multi) TitleTap(touch.Position);
         }
         else if (e is InputEventScreenDrag drag && !multi && fingers.Count == 1)
             TrySwipe(drag.Position);                                 // swing as soon as the finger has moved far enough, not on lift
         else if (e is InputEventKey key)
         {
-            if (!key.Pressed) { held.Remove(key.Keycode); return; }
+            if (!key.Pressed) { held.Remove(key.Keycode); LetGo(); return; }
             if (key.Echo) return;
             keyFocus = true;
             if (state == State.Paused) { MenuKey(key.Keycode); return; }
             if (state == State.Name) return;                         // the name field takes the typing
+            if (state == State.Scores) { if (key.Keycode is Key.Escape or Key.Enter or Key.Space) CloseScores(); return; }
             if (key.Keycode is Key.Escape or Key.P) { Pause(); return; }
-            if (!Live)
+            if (state == State.Title)
             {
-                if (state == State.Title && unlocked > 0 && Keys.TryGetValue(key.Keycode, out var d) && d is Dir.Left or Dir.Right) ShiftLap(d == Dir.Left ? -1 : 1);
-                else if (key.Keycode is Key.Space or Key.Enter) { if (state == State.Title) Start(); else if (Wall - overAt > 0.8) state = State.Title; }
-                return;
+                if (key.Keycode is Key.Space or Key.Enter) { Start(); return; }
+                if (unlocked > 0 && key.Keycode is Key.Q or Key.E) { ShiftLap(key.Keycode == Key.Q ? -1 : 1); return; }
+                if (unlocked > 0 && key.Keycode == Key.R) { SetLap(0); return; }
             }
+            else if (!Live) { if (key.Keycode is Key.Space or Key.Enter && Wall - overAt > 0.8) ToTitle(); return; }
             if (!Keys.TryGetValue(key.Keycode, out var dir)) return;
             held.Add(key.Keycode);
             if (held.Count == 1) Swing(dir);                         // ignored while another direction key is held
@@ -415,28 +543,68 @@ public partial class Game : Node2D
         _ => new(10 * U, 10 * U, P, P),
     };
 
-    // starting lap picker on the title, under the best score, with the text centered below it
-    (Rect2 Box, Rect2 Redo, Vector2 Note, float Width) LapPicker()
+    // Title: text above and controls below the board when there's room, else a column beside it.
+    // Below the board: PLAY, the best score, the starting lap picker and the text under it.
+    (bool Below, float X, float Wd, float Play, float Best, float Picker, float Note) TitleLayout()
     {
         float bottom = BY + 4.5f * T;
-        bool below = BY - 4.5f * T - T * 1.9f >= 0;
-        float x = below ? CX : side == 0 ? (BX - 4.5f * T) / 2 : HX, w = below ? W * 0.9f : (side == 0 ? BX - 4.5f * T : W / 2) * 0.85f;
-        float y = below ? bottom + Math.Min(T * 2.05f, (H - bottom) * 0.58f) : CY + T * 2.05f;
-        float bw = T * 3, s = T * 0.6f, g = T * 0.15f, x0 = x - (bw + g + s) / 2;
-        return (new(x0, y - s / 2, bw, s), new(x0 + bw + g, y - s / 2, s, s), new(x, y + s / 2 + T * 0.42f), w);
+        if (BY - 4.5f * T - T * 1.9f >= 0)
+        {
+            float k = Math.Min(1, (H - bottom) / (T * 3.6f));
+            return (true, CX, W * 0.9f, bottom + T * 0.9f * k, bottom + T * 1.75f * k, bottom + T * 2.45f * k, bottom + T * 3.2f * k);
+        }
+        float x = side == 0 ? (BX - 4.5f * T) / 2 : HX, w = (side == 0 ? BX - 4.5f * T : W / 2) * 0.85f;
+        return (false, x, w, CY - T * 0.2f, CY + T * 0.65f, CY + T * 1.35f, CY + T * 2.1f);
     }
 
-    void ShiftLap(int step)
+    Rect2 PlayRect
     {
-        startLap = (startLap + step + unlocked + 1) % (unlocked + 1);
+        get
+        {
+            var l = TitleLayout();
+            float w = Math.Min(T * 3, l.Wd);
+            return new(l.X - w / 2, l.Play - T * 0.4f, w, T * 0.8f);
+        }
+    }
+
+    // high scores: the gear's mirror image
+    Rect2 ScoresRect => side switch
+    {
+        1 => new(BX + 4.5f * T - P, BY - 4.5f * T, P, P),
+        2 => new(BX - 4.5f * T, BY - 4.5f * T, P, P),
+        _ => new(W - 10 * U - P, 10 * U, P, P),
+    };
+
+    (Rect2 Box, Rect2 Redo, Vector2 Note, float Width) LapPicker()
+    {
+        var l = TitleLayout();
+        float bw = T * 3, s = T * 0.6f, g = T * 0.15f, x0 = l.X - (bw + g + s) / 2;
+        return (new(x0, l.Picker - s / 2, bw, s), new(x0 + bw + g, l.Picker - s / 2, s, s), new(l.X, l.Note), l.Wd);
+    }
+
+    void SetLap(int l)
+    {
+        startLap = l;
+        if (state == State.Title) lap = l;
         Save();
     }
+
+    void ShiftLap(int step) => SetLap((startLap + step + unlocked + 1) % (unlocked + 1));
+
+    void TitleTap(Vector2 p)                                         // clean taps only: swipes play the board
+    {
+        if (PlayRect.Grow(T * 0.1f).HasPoint(p)) Start();
+        else if (ScoresRect.HasPoint(p)) state = State.Scores;
+        else PickLap(p);
+    }
+
+    void CloseScores() { state = State.Title; Resync(); }
 
     bool PickLap(Vector2 p)
     {
         if (unlocked == 0) return false;
         var (box, redo, _, _) = LapPicker();
-        if (redo.Grow(T * 0.1f).HasPoint(p)) { startLap = 0; Save(); }
+        if (redo.Grow(T * 0.1f).HasPoint(p)) SetLap(0);
         else if (box.Grow(T * 0.1f).HasPoint(p)) ShiftLap(p.X < box.GetCenter().X ? -1 : 1);
         else return false;
         return true;
@@ -666,7 +834,7 @@ public partial class Game : Node2D
         DrawSetTransform(shakeOff);
 
         // the board thumps on game beats, and on count beats during GET READY
-        double pt = state == State.Play ? lastT : state == State.Ready && CountDots > 0 ? countT + (CountDots - 1) * countSpb : double.NaN;
+        double pt = state is State.Play or State.Title ? lastT : state == State.Ready && CountDots > 0 ? countT + (CountDots - 1) * countSpb : double.NaN;
         float pulse = opt["pulse"] && !double.IsNaN(pt) ? (float)Math.Max(0, 1 - (now - pt) * 6) : 0;
 
         void Cell(Vector2 c, bool hl)
@@ -682,39 +850,51 @@ public partial class Game : Node2D
         }
         Cell(new Vector2(BX, BY), false);
         foreach (Dir dir in Enum.GetValues<Dir>())
-            for (int d = 1; d <= Arm; d++) Cell(Tile(dir, d), d == 1 && enemies.Any(e => e.Dir == dir && e.D == 1));
+            for (int d = 1; d <= Arm; d++) Cell(Tile(dir, d), d == 1 && (enemies.Any(e => e.Dir == dir && e.D == 1) || hold != null && holdDir == dir));
 
-        if (state != State.Title)
+        Vector2 EnemyAt(Enemy e)
         {
-            foreach (var e in enemies)
+            float k = (float)Math.Clamp((now - e.T) / Math.Min(0.12, 24 / bpm), 0, 1);
+            return Tile(e.Dir, Mathf.Lerp(e.From, e.D, k)) - new Vector2(0, Mathf.Sin(k * Mathf.Pi) * T * (e.Slow ? 0.1f : 0.25f));
+        }
+        // strings: a wide see-through band between the dudes, cut at the board's edge while the back one waits outside,
+        // and from the hero while held
+        Vector2 Hand(Enemy e) => e.D > Arm ? Tile(e.Dir, Arm + 0.5f) : EnemyAt(e);
+        var band = C.Str with { A = 0.4f };
+        foreach (var e in enemies.Where(e => e.Back != null)) DrawLine(Hand(e), Hand(e.Back), band, T * 0.4f);
+        if (hold != null) DrawLine(Tile(holdDir, 0.35f), Hand(hold), band, T * 0.4f);
+        foreach (var e in enemies)
+        {
+            if (e.D > Arm) continue;
+            var pos = EnemyAt(e);
+            if (e.Slow)
             {
-                float k = (float)Math.Clamp((now - e.T) / Math.Min(0.12, 24 / bpm), 0, 1);
-                var pos = Tile(e.Dir, e.From).Lerp(Tile(e.Dir, e.D), k) - new Vector2(0, Mathf.Sin(k * Mathf.Pi) * T * (e.Slow ? 0.1f : 0.25f));
-                if (!e.Slow) { if (fancy) Sprite("enemy", pos, T * 0.9f); else Stick(pos, T * 0.9f, C.Enemy); continue; }
-                // a slow enemy lifts a foot on the beat it skips, then steps on the next; feet take turns
+                // lifts a foot on the beat it skips, then steps on the next; feet take turns
                 float lift = lastB == e.Next - 1 ? (float)Math.Clamp((now - lastT) / 0.08, 0, 1) : 0;
                 if (fancy) Sprite("enemy", pos, T * 1.25f); else Stick(pos, T * 1.25f, C.Slow, 0, true, e.D % 2 == 0 ? lift : -lift);
             }
-            fx.RemoveAll(f => wall - f.T >= 0.25);
-            foreach (var f in fx)
+            else if (fancy) Sprite("enemy", pos, T * 0.9f);
+            else Stick(pos, T * 0.9f, e.Back != null || e.Front != null ? C.Str : C.Enemy);
+        }
+        fx.RemoveAll(f => wall - f.T >= 0.25);
+        foreach (var f in fx)
+        {
+            float a = 1 - (float)(wall - f.T) / 0.25f;
+            var at = Tile(f.Dir, 1);
+            if (f.Poof)
             {
-                float a = 1 - (float)(wall - f.T) / 0.25f;
-                var at = Tile(f.Dir, 1);
-                if (f.Poof)
+                var col = C.Enemy with { A = a };
+                for (int i = 0; i < 8; i++)
                 {
-                    var col = C.Enemy with { A = a };
-                    for (int i = 0; i < 8; i++)
-                    {
-                        float r = (1 - a) * T * 0.7f;
-                        DrawRect(new Rect2(at.X + Mathf.Cos(i) * r - 3 * U, at.Y + Mathf.Sin(i * 1.7f) * r - 3 * U, 6 * U, 6 * U), col);
-                    }
+                    float r = (1 - a) * T * 0.7f;
+                    DrawRect(new Rect2(at.X + Mathf.Cos(i) * r - 3 * U, at.Y + Mathf.Sin(i * 1.7f) * r - 3 * U, 6 * U, 6 * U), col);
                 }
-                else
-                {
-                    var v = Dirs[(int)f.Dir];
-                    float ang = v.Angle();
-                    DrawArc(new Vector2(BX, BY) + v * T * 0.55f, T * 0.45f, ang - 1, ang + 1, 16, (f.Hit ? C.Enemy : C.Muted) with { A = a }, 6 * U, true);
-                }
+            }
+            else
+            {
+                var v = Dirs[(int)f.Dir];
+                float ang = v.Angle();
+                DrawArc(new Vector2(BX, BY) + v * T * 0.55f, T * 0.45f, ang - 1, ang + 1, 16, (f.Hit ? C.Enemy : C.Muted) with { A = a }, 6 * U, true);
             }
         }
         var last = fx.LastOrDefault(f => !f.Poof);
@@ -737,20 +917,22 @@ public partial class Game : Node2D
         string sc = score.ToString(), mult = $"×{Mult}";
         if (OnTitle)
         {
-            string best1 = "Tap to start" + (best > 0 ? $"  ·  Best {best}" : "");
-            if (top - T * 1.9f >= 0)                                 // room above and below the board
+            var l = TitleLayout();
+            const string hint = "Swipe to hit enemies next to you";
+            if (l.Below)
             {
                 Text("CROSSBEAT", CX, top - T * 1.25f, T * 0.85f, 700, C.Line);
-                Text("Swipe to hit enemies next to you", CX, top - T * 0.5f, T * 0.36f, 500, C.Line);
-                Text(best1, CX, bottom + Math.Min(T * 1.2f, (H - bottom) * 0.3f), T * 0.36f, 500, C.Line);
+                Text(hint, CX, top - T * 0.5f, T * 0.36f, 500, C.Line);
             }
-            else                                                     // landscape: beside the board
+            else
             {
-                float x = side == 0 ? (BX - 4.5f * T) / 2 : HX, w = (side == 0 ? BX - 4.5f * T : W / 2) * 0.85f;
-                Text("CROSSBEAT", x, CY - T * 0.7f, Fit("CROSSBEAT", 700, T * 0.85f, w), 700, C.Line);
-                Text("Swipe to hit enemies next to you", x, CY, Fit("Swipe to hit enemies next to you", 500, T * 0.36f, w), 500, C.Line);
-                Text(best1, x, CY + T * 1.2f, Fit(best1, 500, T * 0.36f, w), 500, C.Line);
+                Text("CROSSBEAT", l.X, CY - T * 1.9f, Fit("CROSSBEAT", 700, T * 0.85f, l.Wd), 700, C.Line);
+                Text(hint, l.X, CY - T * 1.2f, Fit(hint, 500, T * 0.36f, l.Wd), 500, C.Line);
             }
+            var play = PlayRect;
+            Box(play, C.Hero, 3 * U);
+            Text("PLAY", play.GetCenter().X, play.GetCenter().Y + T * 0.14f, T * 0.4f, 700, C.Tile);
+            if (best > 0) Text($"Best {best}", l.X, l.Best, T * 0.32f, 500, C.Line);
             if (unlocked > 0)
             {
                 var (box, redo, note, nw) = LapPicker();
@@ -801,6 +983,16 @@ public partial class Game : Node2D
                 DrawLine(c, c + Vector2.FromAngle(i * Mathf.Tau / 8) * P * 0.3f, C.Line, P * 0.13f);
             DrawCircle(c, P * 0.22f, C.Line);
             DrawCircle(c, P * 0.09f, C.Tile);
+        }
+        if (state == State.Title)                                    // high scores: a podium
+        {
+            var r = ScoresRect;
+            Box(r, C.Tile, 3 * U);
+            var c = r.GetCenter();
+            float u = P * 0.09f, y = c.Y + 2.6f * u;
+            DrawRect(new Rect2(c.X - 3 * u, y - 3 * u, 2 * u, 3 * u), C.Line);
+            DrawRect(new Rect2(c.X - u, y - 5 * u, 2 * u, 5 * u), C.Line);
+            DrawRect(new Rect2(c.X + u, y - 2 * u, 2 * u, 2 * u), C.Line);
         }
 
         // banners use the empty corner beside the cross, never over enemies
@@ -880,18 +1072,30 @@ public partial class Game : Node2D
             Text("GAME OVER", CX, y0, T * 0.6f, 700, Colors.White);
             Text($"Score {score}  ·  Best {best}", CX, y0 + T * 0.65f, T * 0.32f, 500, Colors.White);
             Text($"BPM {endBpm}{LapTag(endLap)}  ·  Best {bestBpm}{LapTag(bestLap)}", CX, y0 + T * 1.1f, T * 0.32f, 500, Colors.White);
-            Text("HIGH SCORES", CX, y0 + T * 1.9f, T * 0.32f, 700, Colors.White);
-            if (board.Count == 0) Text("No scores yet", CX, y0 + T * 2.45f, T * 0.3f, 500, Colors.White);
-            for (int i = 0; i < board.Count; i++)
-            {
-                float y = y0 + T * (2.45f + i * 0.42f);
-                var col = i == newRank ? hi : Colors.White;
-                Text($"{i + 1}.", CX - T * 2.4f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
-                Text(board[i].Name, CX - T * 2.2f, y, T * 0.3f, 600, col, HorizontalAlignment.Left);
-                Text(board[i].Score.ToString(), CX + T * 0.6f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
-                if (board[i].Bpm > 0) Text($"at {board[i].Bpm}BPM{LapTag(board[i].Lap)}", CX + T * 0.8f, y, T * 0.3f, 500, col, HorizontalAlignment.Left);
-            }
+            HighScores(y0 + T * 1.9f, newRank, hi);
             Text("Tap to continue", CX, y0 + T * 5.1f, T * 0.32f, 500, Colors.White);
+        }
+        if (state == State.Scores)
+        {
+            DrawRect(new Rect2(0, 0, W, H), new Color(0, 0, 0, 0.75f));
+            float y0 = H / 2 - T * 1.6f;
+            HighScores(y0, -1, hi);
+            Text("Tap to close", CX, y0 + T * 3.2f, T * 0.32f, 500, Colors.White);
+        }
+    }
+
+    void HighScores(float y0, int mark, Color hi)
+    {
+        Text("HIGH SCORES", CX, y0, T * 0.32f, 700, Colors.White);
+        if (board.Count == 0) Text("No scores yet", CX, y0 + T * 0.55f, T * 0.3f, 500, Colors.White);
+        for (int i = 0; i < board.Count; i++)
+        {
+            float y = y0 + T * (0.55f + i * 0.42f);
+            var col = i == mark ? hi : Colors.White;
+            Text($"{i + 1}.", CX - T * 2.4f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
+            Text(board[i].Name, CX - T * 2.2f, y, T * 0.3f, 600, col, HorizontalAlignment.Left);
+            Text(board[i].Score.ToString(), CX + T * 0.6f, y, T * 0.3f, 500, col, HorizontalAlignment.Right);
+            if (board[i].Bpm > 0) Text($"at {board[i].Bpm}BPM{LapTag(board[i].Lap)}", CX + T * 0.8f, y, T * 0.3f, 500, col, HorizontalAlignment.Left);
         }
     }
 }
